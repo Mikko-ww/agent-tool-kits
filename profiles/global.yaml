@@ -23,6 +23,9 @@ assets:
   character-design:
     kind: skill
     description: 从角色立绘生成设定板，含正侧背三视图
+  project-learned-skills:
+    kind: skill
+    description: 从项目工作中提炼、复验并按需复用项目经验与流程技能
   atkits:
     kind: cli
     description: 跨平台安装和管理 Agent 技能与插件
