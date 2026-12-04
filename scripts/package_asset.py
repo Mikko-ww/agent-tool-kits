@@ -9,6 +9,11 @@ from pathlib import Path
 
 from ruamel.yaml import YAML
 
+if __package__:
+    from .skill_names import is_vault_skill_name
+else:
+    from skill_names import is_vault_skill_name
+
 IGNORED_NAMES = {".DS_Store", "__pycache__", ".git"}
 
 
@@ -19,6 +24,8 @@ class PackageAssetError(ValueError):
 def package_asset(kind: str, name: str, version: str, repo_root: Path, output_dir: Path) -> Path:
     if kind not in {"skill", "plugin"}:
         raise PackageAssetError(f"unsupported asset kind {kind!r}")
+    if kind == "skill" and not is_vault_skill_name(name):
+        raise PackageAssetError(f"vault skill name must match mk-<slug>: {name!r}")
     source_dir = _asset_dir(kind, name, repo_root)
     metadata = _load_metadata(kind, source_dir)
     if metadata.get("name") != name:
@@ -29,22 +36,49 @@ def package_asset(kind: str, name: str, version: str, repo_root: Path, output_di
             f"asset version mismatch for {name}: expected {version!r}, got {actual_version!r}"
         )
 
+    files = _package_files(source_dir)
+    if kind == "plugin":
+        _validate_bundled_skills(source_dir, files, metadata.get("skills", "skills"))
+
     output_dir.mkdir(parents=True, exist_ok=True)
     archive_path = output_dir / f"{name}-{version}.tar.gz"
     with tarfile.open(archive_path, "w:gz") as archive:
-        for path in sorted(source_dir.rglob("*")):
-            if any(part in IGNORED_NAMES for part in path.parts):
-                continue
-            if path.is_symlink():
-                raise PackageAssetError(f"refusing to package symlink: {path}")
-            if not path.is_file():
-                continue
+        for path in files:
             archive.add(path, arcname=f"{name}/{path.relative_to(source_dir)}", recursive=False)
     digest = hashlib.sha256(archive_path.read_bytes()).hexdigest()
     (output_dir / f"{archive_path.name}.sha256").write_text(
         f"{digest}  {archive_path.name}\n", encoding="utf-8"
     )
     return archive_path
+
+
+def _package_files(source_dir: Path) -> list[Path]:
+    files = []
+    for path in sorted(source_dir.rglob("*")):
+        if any(part in IGNORED_NAMES for part in path.relative_to(source_dir).parts):
+            continue
+        if path.is_symlink():
+            raise PackageAssetError(f"refusing to package symlink: {path}")
+        if path.is_file():
+            files.append(path)
+    return files
+
+
+def _validate_bundled_skills(source_dir: Path, files: list[Path], skills_path: object) -> None:
+    if not isinstance(skills_path, str) or not skills_path.strip():
+        raise PackageAssetError("plugin skills path must be a relative directory")
+    relative = Path(skills_path)
+    if relative.anchor or ".." in relative.parts or "\\" in skills_path:
+        raise PackageAssetError("plugin skills path must be a relative directory")
+    skills_dir = source_dir / relative
+    for path in files:
+        if path.name != "SKILL.md" or not path.is_relative_to(skills_dir):
+            continue
+        name = path.parent.name
+        if not is_vault_skill_name(name):
+            raise PackageAssetError(f"bundled skill name must match mk-<slug>: {path.parent}")
+        if _load_metadata("skill", path.parent).get("name") != name:
+            raise PackageAssetError(f"bundled skill name mismatch in {path}: expected {name!r}")
 
 
 def _asset_dir(kind: str, name: str, repo_root: Path) -> Path:

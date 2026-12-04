@@ -40,16 +40,19 @@ class RegistryClient:
                 temporary.unlink()
 
     def cached(self) -> Catalog:
-        if not self.home.catalog_path.is_file():
-            raise RegistryError("catalog cache is missing")
-        text = self.home.catalog_path.read_text(encoding="utf-8")
-        return Catalog(_parse_json(text))
+        return read_cached_catalog(self.home)
 
     def resolve(self, kind: str, name: str, version: str | None = None) -> AssetVersion:
         catalog = self.cached()
         if version is None:
             return catalog.latest(kind, name)
         return catalog.require_version(kind, name, version)
+
+
+def read_cached_catalog(home: AtkitsHome) -> Catalog:
+    if not home.catalog_path.is_file():
+        raise RegistryError("catalog cache is missing")
+    return Catalog(_parse_json(home.catalog_path.read_text(encoding="utf-8")))
 
 
 def _catalog_asset_id(release: Mapping[str, object]) -> int:

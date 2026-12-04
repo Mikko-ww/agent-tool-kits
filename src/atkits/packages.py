@@ -39,32 +39,46 @@ class PackageStore:
         return self.home.packages_path / kind_dir / name / version
 
     def ensure(
-        self, asset: AssetVersion, downloader: Callable[[AssetVersion], Path] | None = None
+        self,
+        asset: AssetVersion,
+        downloader: Callable[[AssetVersion], Path] | None = None,
+        *,
+        reverify_cached: bool = False,
     ) -> Path:
         destination = self.path_for(asset.kind, asset.name, asset.version)
         if destination.exists():
-            if self._cache_is_valid(destination, asset):
+            if not self._cache_is_valid(destination, asset):
+                raise PackageError(f"package path already exists: {destination}")
+            if not reverify_cached:
                 return destination
-            raise PackageError(f"package path already exists: {destination}")
 
         if downloader is not None:
-            return self._verify_and_extract(downloader(asset), asset)
+            return self._verify_and_extract(downloader(asset), asset, reverify_cached)
         if self._download_asset is None:
             raise PackageError("no release package downloader configured")
         self.home.tmp_path.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="download-", dir=self.home.tmp_path) as temporary:
             archive = Path(temporary) / "package.tar.gz"
             self._download_asset(asset.asset_id, archive)
-            return self._verify_and_extract(archive, asset)
+            return self._verify_and_extract(archive, asset, reverify_cached)
 
-    def _verify_and_extract(self, archive: Path, asset: AssetVersion) -> Path:
+    def _verify_and_extract(
+        self, archive: Path, asset: AssetVersion, reverify_cached: bool
+    ) -> Path:
         actual_hash = sha256_file(archive)
         if actual_hash != asset.sha256:
             raise PackageError(
                 f"sha256 mismatch for {asset.kind} {asset.name}@{asset.version}: "
                 f"expected {asset.sha256}, got {actual_hash}"
             )
-        return self.extract(archive, asset.kind, asset.name, asset.version, asset=asset)
+        return self.extract(
+            archive,
+            asset.kind,
+            asset.name,
+            asset.version,
+            asset=asset,
+            reverify_cached=reverify_cached,
+        )
 
     def extract(
         self,
@@ -74,12 +88,15 @@ class PackageStore:
         version: str,
         *,
         asset: AssetVersion | None = None,
+        reverify_cached: bool = False,
     ) -> Path:
         destination = self.path_for(kind, name, version)
-        if destination.exists():
-            if asset is not None and self._cache_is_valid(destination, asset):
+        exists = destination.exists()
+        if exists:
+            if asset is None or not self._cache_is_valid(destination, asset):
+                raise PackageError(f"package path already exists: {destination}")
+            if not reverify_cached:
                 return destination
-            raise PackageError(f"package path already exists: {destination}")
 
         self.home.tmp_path.mkdir(parents=True, exist_ok=True)
         temporary = self.home.tmp_path / f"package-{os.getpid()}-{uuid.uuid4().hex}"
@@ -90,6 +107,12 @@ class PackageStore:
             _validate_extracted_package(temporary, kind, name, version)
             if asset is not None:
                 _write_package_marker(package_root, asset)
+            if exists:
+                if destination.is_symlink() or sha256_tree(destination) != sha256_tree(
+                    package_root
+                ):
+                    raise PackageError(f"cached package content has changed: {destination}")
+                return destination
             destination.parent.mkdir(parents=True, exist_ok=True)
             os.replace(package_root, destination)
             return destination

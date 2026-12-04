@@ -22,6 +22,7 @@ from atkits.github import GitHubError, GitHubNetworkError, GitHubReleaseClient
 from atkits.home import AtkitsHome
 from atkits.installers import InstallConflict, Installer
 from atkits.lifecycle import Lifecycle, LifecycleError, StatusReport
+from atkits.migration import SkillNameMigration
 from atkits.models import Catalog, RegistryError
 from atkits.packages import PackageError, PackageStore
 from atkits.platforms import (
@@ -41,6 +42,8 @@ app = typer.Typer(
 )
 cache_app = typer.Typer(help="管理本地缓存。")
 app.add_typer(cache_app, name="cache")
+migrate_app = typer.Typer(help="迁移已安装的受管资产。")
+app.add_typer(migrate_app, name="migrate")
 
 console = Console()
 err = Console(stderr=True)
@@ -254,6 +257,84 @@ def status() -> None:
     runtime = _build_runtime()
     reports = runtime.lifecycle.status()
     _render_status(reports)
+
+
+@migrate_app.command("skill-names")
+def migrate_skill_names(
+    dry_run: Annotated[bool, typer.Option("--dry-run", help="仅预览，不写入或下载")] = False,
+    keep_old: Annotated[bool, typer.Option("--keep-old", help="安装验证后仍保留旧名")] = False,
+    project_root: Annotated[
+        list[Path] | None, typer.Option("--project-root", help="补充项目根目录，可重复指定")
+    ] = None,
+) -> None:
+    """预览并交互确认后，将受管旧名技能迁移到 mk- 名称。"""
+    home = AtkitsHome.discover()
+    migration = SkillNameMigration(
+        home, os_name=_current_os_name(), env=os.environ, project_roots=project_root or ()
+    )
+    try:
+        plan = migration.plan()
+    except (OSError, RuntimeError, ValueError) as exc:
+        err.print(Text(f"无法生成迁移预览：{exc}"))
+        raise typer.Exit(1) from exc
+    if not plan:
+        console.print("没有找到需要迁移的受管旧名技能。")
+        return
+
+    table = Table(title="旧名技能迁移预览", box=box.SIMPLE)
+    for column in ("旧名 → 新名", "版本", "安装范围", "平台 / 方式", "物理路径", "计划"):
+        table.add_column(column, overflow="fold")
+    ready = 0
+    for group in plan.values():
+        for item in group:
+            old = item.old
+            action = item.blocked
+            if action is None:
+                ready += 1
+                action = ("复用并验证" if item.existing else "安装并验证") + (
+                    "；保留旧名" if keep_old else "；成功后卸载旧名"
+                )
+            table.add_row(
+                Text(f"{old.name} → {item.new_path.name}"),
+                Text(old.version or "—"),
+                Text(
+                    str(item.project_root or "项目根目录未核实")
+                    if old.scope == "project"
+                    else old.scope
+                ),
+                Text(f"{', '.join(old.consumers)} / {old.strategy}"),
+                Text(f"{old.path}\n→ {item.new_path}"),
+                Text(action),
+            )
+    console.print(table)
+    if dry_run or not ready:
+        return
+    if not _has_interactive_terminal():
+        err.print("实际迁移必须在交互终端确认；非交互环境请使用 --dry-run。")
+        raise typer.Exit(2)
+    if not typer.confirm(f"执行预览中可迁移的 {ready} 个目标？", default=False):
+        console.print("已取消，未改动安装。")
+        return
+
+    try:
+        runtime = _build_runtime()
+        store = PackageStore(home, download_asset=runtime.registry.github.download_asset)
+        results = migration.apply(plan, store, keep_old=keep_old)
+    except (OSError, RuntimeError, ValueError, GitHubError) as exc:
+        err.print(Text(f"迁移未完成：{exc}"))
+        raise typer.Exit(1) from exc
+
+    failed = False
+    for result in results:
+        if result.status == "incomplete":
+            failed = True
+            err.print(Text(f"未完成 {result.item.old.path}：{result.detail}"))
+        else:
+            label = "已安装验证（保留旧名）" if result.status == "kept" else "已迁移"
+            console.print(Text(f"{label}：{result.item.new_path}"))
+    console.print("请更新项目文档或快捷方式里的技能调用名；本命令不会修改这些文件。")
+    if failed:
+        raise typer.Exit(1)
 
 
 @app.command()

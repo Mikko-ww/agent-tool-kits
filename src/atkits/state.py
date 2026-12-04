@@ -32,7 +32,12 @@ class StateStore:
 
     def all(self) -> list[InstallTarget]:
         with self.lock:
-            data = self._load()
+            return self.snapshot(self.home)
+
+    @staticmethod
+    def snapshot(home: AtkitsHome) -> list[InstallTarget]:
+        """Read the last atomic state snapshot without creating a lock file or layout."""
+        data = _read_state(home.state_path)
         records = [_decode_target(raw) for raw in data["installs"].values()]
         return sorted(records, key=lambda record: record.key())
 
@@ -88,18 +93,7 @@ class StateStore:
             return updated
 
     def _load(self) -> dict[str, object]:
-        if not self.path.is_file():
-            return {"schema_version": _STATE_SCHEMA_VERSION, "installs": {}}
-        try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError as exc:
-            raise StateError(f"invalid state JSON: {exc}") from exc
-        if data.get("schema_version") != _STATE_SCHEMA_VERSION:
-            raise StateError(f"unsupported state schema_version {data.get('schema_version')!r}")
-        installs = data.get("installs")
-        if not isinstance(installs, dict):
-            raise StateError("state 'installs' must be an object")
-        return data
+        return _read_state(self.path)
 
     def _save(self, data: dict[str, object]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -112,6 +106,20 @@ class StateStore:
         finally:
             if temporary.exists():
                 temporary.unlink()
+
+
+def _read_state(path: Path) -> dict[str, object]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {"schema_version": _STATE_SCHEMA_VERSION, "installs": {}}
+    except json.JSONDecodeError as exc:
+        raise StateError(f"invalid state JSON: {exc}") from exc
+    if not isinstance(data, dict) or data.get("schema_version") != _STATE_SCHEMA_VERSION:
+        raise StateError("unsupported state schema_version")
+    if not isinstance(data.get("installs"), dict):
+        raise StateError("state 'installs' must be an object")
+    return data
 
 
 def _state_key(kind: str, name: str, scope: str, project_id: str | None, target_id: str) -> str:

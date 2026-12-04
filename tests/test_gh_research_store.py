@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-SCRIPT = REPO_ROOT / "skills" / "gh-research" / "scripts" / "gh_research.py"
+SCRIPT = REPO_ROOT / "skills" / "mk-gh-research" / "scripts" / "gh_research.py"
 
 
 @pytest.fixture(scope="module")

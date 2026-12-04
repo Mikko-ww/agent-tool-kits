@@ -5,8 +5,8 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-RENDER = REPO_ROOT / "skills" / "gh-research" / "scripts" / "render_report.py"
-SCRIPT = REPO_ROOT / "skills" / "gh-research" / "scripts" / "gh_research.py"
+RENDER = REPO_ROOT / "skills" / "mk-gh-research" / "scripts" / "render_report.py"
+SCRIPT = REPO_ROOT / "skills" / "mk-gh-research" / "scripts" / "gh_research.py"
 
 
 def _load(name, path):

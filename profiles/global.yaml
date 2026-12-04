@@ -2,31 +2,31 @@ schema_version: 2
 type: collection
 
 assets:
-  ai-image-prompt-engineer:
+  mk-ai-image-prompt-engineer:
     kind: skill
     description: 编写和优化 AI 生图提示词
-  searching-github-projects:
+  mk-searching-github-projects:
     kind: skill
     description: 搜索、筛选并比较 GitHub 项目
-  gh-research:
+  mk-gh-research:
     kind: skill
     description: 取证式 GitHub 项目调研，产出证据链与 HTML 报告
-  skill-lookup:
+  mk-skill-lookup:
     kind: skill
     description: 查找、获取和安装 Agent 技能
-  skill-smith:
+  mk-skill-smith:
     kind: skill
     description: 创建、校验、打包和安装 Agent 技能
   matt-agent-skills:
     kind: plugin
     description: Matt Pocock 的 Agent 技能合集
-  character-design:
+  mk-character-design:
     kind: skill
     description: 从角色立绘生成设定板，含正侧背三视图
-  project-learned-skills:
+  mk-project-learned-skills:
     kind: skill
     description: 从项目工作中提炼、复验并按需复用项目经验与流程技能
-  decision-first-reporting:
+  mk-decision-first-reporting:
     kind: skill
     description: 让 Agent 在任务对话中向委托人汇报进展和验收、关键风险以及需要用户决定的事项
   atkits:

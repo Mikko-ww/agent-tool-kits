@@ -90,8 +90,8 @@ Windows 交互安装发布版时，如果没有通过 `--method` 或预设选定
 非交互场景（如管道、CI 或显式指定 `--no-input`）不会打开菜单，必须提供 `--platform`、`--preset` 或 `--all`。例如：
 
 ```bash
-atkits install character-design --platform codex,claude --no-input
-atkits install character-design --scope project --project-root "$PWD"
+atkits install mk-character-design --platform codex,claude --no-input
+atkits install mk-character-design --scope project --project-root "$PWD"
 ```
 
 ## 平台选择
@@ -130,11 +130,30 @@ Codex 的全局用户目录是：
 
 ## 版本
 
+- 金库的独立技能和插件内置技能均使用 `mk-` 前缀，例如 `mk-character-design` 和 `mk-matt-to-spec`。插件自身的资产名、外部收藏和 CLI 名称不变。
 - Skill / Plugin 使用 SemVer 2.0.0。
 - 默认安装最高稳定版本。
 - 预发布版本只有显式指定才安装。
 - 可安装历史版本实现回退。
 - CLI 使用 PEP 440 静态版本，Release tag 必须与 `pyproject.toml` 一致。
+
+### 已安装旧名技能怎么切换
+
+新旧名称是两个资产，普通 `update` 不会自动改名。新名发布后：
+
+```bash
+atkits check
+atkits migrate skill-names --dry-run  # 只读预览，不下载或写入安装状态
+atkits migrate skill-names           # 先预览，再在终端确认
+```
+
+迁移只识别 `atkits` 已记录的旧名独立技能，按同版本、原项目或全局范围、原物理路径的并列目录、原平台和安装方式处理。共享目录只迁一次。找不到同版本的新包、本地副本被修改、安装是 `editable`，或新路径已被占用时会跳过，不覆盖。项目根目录无法核实时可用 `--project-root` 补充路径（可重复，不是项目筛选器）。命令不会扫描或删除未受管的副本。
+
+同组新安装全部验证通过后才卸载旧名；验证包括包的 SHA-256、安装内容和状态记录，不会代你在宿主中调用技能。想先测试实际调用，可用 `--keep-old` 保留旧名，确认可用后再运行普通迁移。中断后重新预览，符合计划的已安装新名会被复用；遇到未登记的占用路径则保留现场并提示。迁移不会更新项目里的调用名或清缓存。
+
+也可手动按原平台及作用域安装新名，确认可用后用 `atkits uninstall <旧名>` 卸载；不要手动改 `state.json`。旧 Release 保留，但不再出现在新版远端清单中。
+
+插件内置技能不单独安装：升级到含新调用名的插件版本后，更新引用即可。插件本身仍按原资产名安装和更新；历史插件版本保留原来的调用名。
 
 ## 外部技能收藏
 
@@ -159,7 +178,7 @@ external_skills:
 ## Editable 开发安装
 
 ```bash
-atkits install ./skills/foo --editable --platform codex
+atkits install ./skills/mk-character-design --editable --platform codex
 ```
 
 Editable 安装会把平台目录链接到当前工作目录，适合本地开发。

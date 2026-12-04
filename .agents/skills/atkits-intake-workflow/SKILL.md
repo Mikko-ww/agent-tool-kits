@@ -11,7 +11,7 @@ description: "只在 agent-tool-kits 仓库内使用：把 temp_ref 里引入的
 
 ## 目标
 
-把 `temp_ref/` 中待引入的一个资产，变成符合本仓库结构、通过本地验证、已注册 collection 的 `skills/<name>/` 或 `plugins/<name>/`，全程不修改 `temp_ref/` 原件，不发布。
+把 `temp_ref/` 中待引入的一个资产，变成符合本仓库结构、通过本地验证、已注册 collection 的 `skills/mk-<slug>/` 或 `plugins/<name>/`，全程不修改 `temp_ref/` 原件，不发布。
 
 ## 输入约定
 
@@ -27,7 +27,8 @@ description: "只在 agent-tool-kits 仓库内使用：把 temp_ref 里引入的
    - 技能：目录含 `SKILL.md`
    - 插件：目录含 `plugin.yaml`
 2. **frontmatter**：
-   - `name` 必须与目录名一致。
+   - 记录「来源名 → 目标名」。独立技能和插件内置技能的目标名按 `AGENTS.md` 规范化为 `mk-<slug>`；已有合法前缀则保留，不重复添加。如果名称不明确、目标已存在或外部条目同名，审查报告列出冲突并请用户确认，不覆盖。插件自身的资产名和只登记到 `favorites.yaml` 的外部收藏不改名。
+   - 入库后技能目录名与 frontmatter `name` 必须一致；独立技能还须与 collection 资产键一致。检查随包分发的调用示例、交叉引用、平台 UI 配置和 eval 元数据。不要把与技能身份无关的路径或上游名称一起改掉。
    - `description` 非空、可触发、说明何时使用。
    - `metadata.version` 是合法 SemVer；新引入资产统一从 `0.1.0` 开始。
 3. **结构完整性**：
@@ -49,22 +50,24 @@ description: "只在 agent-tool-kits 仓库内使用：把 temp_ref 里引入的
 
 ## 入库步骤
 
-1. 向用户展示审查报告和写入计划（结论、问题分级、目标目录、文件清单、`profiles/global.yaml` 变更），**本轮到此结束**。用户要求“引入/入库”的一般性指令只代表开始审查，不构成写入确认；必须等用户在后续消息中对报告明确确认（如“确认”“按此执行”）后，才进入第 2 步。
-2. 复制资产到 `skills/<name>/` 或 `plugins/<name>/`：
+1. 向用户展示审查报告和写入计划（结论、问题分级、来源名与目标名、目标目录、引用和文件清单、`profiles/global.yaml` 变更），**本轮到此结束**。用户要求“引入/入库”的一般性指令只代表开始审查，不构成写入确认；必须等用户在后续消息中对报告明确确认（如“确认”“按此执行”）后，才进入第 2 步。
+2. 复制资产到 `skills/mk-<slug>/` 或 `plugins/<name>/`：
    - 排除 `.DS_Store`、`__pycache__`、`.git`、`.pytest_cache` 等垃圾文件。
    - 拒绝复制 symlink。
    - 不修改 `temp_ref/` 原件。
 3. 规范化 frontmatter：只留 `name`、`description`、`metadata.version`；新资产版本写 `0.1.0`。
 4. 注册 collection：在 `profiles/global.yaml` 的 `assets:` 下新增：
    ```yaml
-   <name>:
+   mk-<slug>:
      kind: skill
      description: 述明核心用途的一句简体中文
    ```
-   插件使用 `kind: plugin`。简介填写审查时确认的文案。项目内部工作流技能（`.agents/skills/atkits-*`）不注册。
+   插件使用自己的名称和 `kind: plugin`，内置技能不单独登记。简介填写审查时确认的文案。项目内部工作流技能（`.agents/skills/atkits-*`）不注册。
 5. 本地验证：
    ```bash
-   .venv/bin/python scripts/package_asset.py skill <name> 0.1.0 . dist
+   .venv/bin/python scripts/package_asset.py skill mk-<slug> 0.1.0 . dist
+   # 入库的是插件时，改为：
+   .venv/bin/python scripts/package_asset.py plugin <name> 0.1.0 . dist
    ```
    确认 `.tar.gz` 和 `.sha256` 生成、hash 一致。`uv run` 在受限沙箱可能因缓存权限失败，用 `.venv/bin/python` 兜底。
 6. 用 YAML 解析确认 `profiles/global.yaml` 仍然合法。
@@ -76,6 +79,6 @@ description: "只在 agent-tool-kits 仓库内使用：把 temp_ref 里引入的
 - 不执行第三方脚本的业务逻辑，只允许只读校验。
 - 不修改、不删除 `temp_ref/` 中的任何内容。
 - 不把无许可证的第三方内容复制进仓库。
-- 不注册项目内部工作流技能到 `profiles/global.yaml`。
+- 不注册项目内部工作流技能到 `profiles/global.yaml`。项目技能目录若通过链接引用已入库技能，链接名和目标都使用正式名称。
 - 不发布、不打 tag、不推送；发布交给 `atkits-release-workflow`。
 - 任何验证失败立即停止并报告，不带病入库。

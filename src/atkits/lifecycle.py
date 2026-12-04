@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import shutil
 import sys
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from functools import wraps
 from pathlib import Path
-from typing import Protocol
+from typing import Concatenate, ParamSpec, Protocol, TypeVar
 
 from atkits.home import AtkitsHome
 from atkits.installers import Installer
@@ -22,6 +23,21 @@ class LifecycleError(RuntimeError):
 
 class InstallConflict(RuntimeError):
     """Raised when a target conflict prevents installation or uninstall."""
+
+
+_P = ParamSpec("_P")
+_T = TypeVar("_T")
+
+
+def _serialize_mutation(
+    method: Callable[Concatenate[Lifecycle, _P], _T],
+) -> Callable[Concatenate[Lifecycle, _P], _T]:
+    @wraps(method)
+    def locked(self: Lifecycle, /, *args: _P.args, **kwargs: _P.kwargs) -> _T:
+        with self.state.lock:
+            return method(self, *args, **kwargs)
+
+    return locked
 
 
 class RegistryProtocol(Protocol):
@@ -87,6 +103,7 @@ class Lifecycle:
         self.os_name = os_name or _current_os_name()
         self.env = dict(env or {})
 
+    @_serialize_mutation
     def install(
         self,
         kind: str,
@@ -157,6 +174,7 @@ class Lifecycle:
             records.append(installed_record)
         return InstallResult(tuple(records))
 
+    @_serialize_mutation
     def install_editable(
         self,
         source_path: Path,
@@ -202,6 +220,7 @@ class Lifecycle:
             records.append(installed_record)
         return InstallResult(tuple(records))
 
+    @_serialize_mutation
     def update(
         self,
         kind: str,
@@ -242,6 +261,7 @@ class Lifecycle:
             latest_version=latest.version,
         )
 
+    @_serialize_mutation
     def uninstall(
         self,
         kind: str,
@@ -288,6 +308,7 @@ class Lifecycle:
     def check(self):
         return self.registry.refresh()
 
+    @_serialize_mutation
     def doctor(self, fix: bool = False) -> list[StatusReport]:
         reports = self.status()
         if fix:
@@ -298,6 +319,7 @@ class Lifecycle:
             reports = self.status()
         return reports
 
+    @_serialize_mutation
     def prune_cache(self) -> list[Path]:
         referenced = {
             record.package_path.resolve()

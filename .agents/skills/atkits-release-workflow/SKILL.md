@@ -17,8 +17,8 @@ description: "只在 agent-tool-kits 仓库内使用：发布、升级或 bump �
 
 1. 确认仓库是干净的，或只有目标资产发生了修改。
 2. 识别资产类型：
-   - 技能：`skills/<name>/SKILL.md`
-   - 插件：`plugins/<name>/plugin.yaml`
+   - 独立技能：`skills/mk-<slug>/SKILL.md`；确认目录名、frontmatter `name`、`profiles/global.yaml` 资产键和预定 tag 的技能名一致。
+   - 插件：`plugins/<name>/plugin.yaml` 及平台 manifest 的插件 ID 保持一致；确认每个内置技能的目录和 frontmatter `name` 匹配 `mk-<slug>`，调用与交叉引用同步。内置技能随插件发布，不单独打 tag。
 3. 读取当前版本。
 4. 如果用户没有明确说明升级幅度，先和用户确认目标版本。
 5. 除非用户明确要求发布 `cli-v<version>`，否则不要用本技能发布 CLI wheel。
@@ -32,37 +32,37 @@ description: "只在 agent-tool-kits 仓库内使用：发布、升级或 bump �
 - 破坏性变更或行为大幅改变 → major
 - 试验版本 → prerelease
 
-不要复用已经存在的版本号。
+不要在同一资产名下复用已经发布的版本号。独立技能名称迁移时，旧名和新名是不同的发布身份；不要改写旧 tag 或旧包。插件内置技能改名属于调用方式的破坏性变更，插件 ID 不变，应发布新版本并在说明中列清调用名的变化。首次批量迁移的 catalog 切换顺序见 `docs/ARCHITECTURE.md` 的发布流水线。
 
 ## 发布步骤
 
 1. 只修改版本字段：
    - 技能：`SKILL.md` 里的 `metadata.version`
-   - 插件：`plugin.yaml` 里的 `version`
+   - 插件：`plugin.yaml` 和随包提供的平台 manifest 中的 `version` 同步更新
 2. 运行：
    ```bash
    uv run pytest
-   uvx ruff format src tests scripts
-   uvx ruff check src tests scripts
+   uv run ruff format --check src tests scripts
+   uv run ruff check src tests scripts
    uv build --quiet
    ```
 3. 本地打包单个资产：
    ```bash
-   uv run python scripts/package_asset.py skill <name> <version> . dist
+   uv run python scripts/package_asset.py skill mk-<slug> <version> . dist
    ```
    或：
    ```bash
    uv run python scripts/package_asset.py plugin <name> <version> . dist
    ```
-4. 确认压缩包和 `.sha256` 文件都存在。
+4. 确认压缩包和 `.sha256` 都存在、校验值一致，归档根目录等于正式资产名。
 5. 创建 tag：
    ```text
-   skill-<name>-v<version>
+   skill-mk-<slug>-v<version>
    plugin-<name>-v<version>
    ```
 6. 只有在用户确认之后，才允许推送 tag。
 7. 检查 GitHub Actions 和生成的 Release。
-8. 确认 CI 已更新 `catalog.json`。
+8. 确认 CI 已更新 `catalog.json`，核对新名、版本、Release 资产和 SHA-256。若是首次批量切换，另外在规则合并后确认旧名不再列出。
 
 ## 硬性规则
 

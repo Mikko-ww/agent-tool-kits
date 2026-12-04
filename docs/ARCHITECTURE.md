@@ -24,8 +24,8 @@
 
 ### 2.1 Release
 
-- `skill-<name>-v<version>`
-- `plugin-<name>-v<version>`
+- `skill-mk-<slug>-v<version>`：独立技能的资产名是 `mk-<slug>`，也是技能目录、frontmatter `name`、collection 资产键和归档根目录名。
+- `plugin-<name>-v<version>`：插件资产名不变；内置技能随插件打包，其目录和 frontmatter `name` 必须为同一个 `mk-<slug>`。内置技能没有独立 Release 或 catalog 项。
 - `cli-v<version>`
 - `registry`：固定 Release，存放 `catalog.json`
 
@@ -44,6 +44,7 @@
 
 - `latest` 按 SemVer precedence 计算，不按上传时间。
 - 预发布版本不进入默认 latest。
+- `skills` 只收录合法 `mk-` 名称的独立技能 Release。旧名 Release 保留在 GitHub，但不会出现在新 catalog 中，也不会映射到新名：包内名称和本地安装状态都按资产名校验或索引。插件仍按原资产名列在 `plugins`，新版内置技能名由插件包决定；历史插件归档、外部技能收藏和 CLI 不受此过滤规则影响。
 - `collection.presets` 来自 `profiles/global.yaml`。
 - 远端清单的简介为可选字段：自有资产来自 `profiles/global.yaml` 中的 `assets.<name>.description`，外部收藏来自 `favorites.yaml` 对应条目。旧 catalog 缺少简介时显示「—」。
 - `external_skills` 来自 `favorites.yaml`。
@@ -84,6 +85,10 @@ kind:name:scope:<project-id|global|editable>:<target-id>
 - consumers
 - package_path 或 source_path
 - artifact_sha256 / content_sha256
+
+### 3.3 独立技能改名迁移
+
+`atkits migrate skill-names` 针对当前 schema 中已受管的安装，不导入旧 `apply/import` 状态。预览读取原子状态快照和缓存 catalog；写入必须交互确认。根据固定名称映射选择同版本 Release，确认后在状态锁下复核原物理路径、共享平台和包的身份。按同一技能与作用域分组：先安装并验证整组新目标，再使用正常卸载策略处理旧记录。已验证的新安装可在重试时复用，不接管未知目录、不重写旧包、不清缓存。
 
 ## 4. 平台解析
 
@@ -206,5 +211,6 @@ tag push
 ```
 
 - catalog 更新串行。
+- 首次切换命名空间时，先从迁移分支发布全部新名的稳定 Release，再合并到 `main` 触发严格 catalog 重建。合并前旧构建器可能同时列出新旧名；若提前合并，尚未发布新名的技能会暂时从远端清单消失。
 - CLI tag 与 pyproject version 必须一致。
 - 重复发布同版本不同内容会失败。

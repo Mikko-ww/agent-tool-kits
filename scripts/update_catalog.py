@@ -10,6 +10,11 @@ from typing import Any
 
 from semver import Version
 
+if __package__:
+    from .skill_names import is_vault_skill_name
+else:
+    from skill_names import is_vault_skill_name
+
 _TAG_RE = re.compile(r"^(skill|plugin)-(.+)-v([^+]+(?:\+[^+]+)?)$")
 _CLI_TAG_RE = re.compile(r"^cli-v([^+]+(?:\+[^+]+)?)$")
 
@@ -45,6 +50,9 @@ def build_catalog(
         if not match:
             continue
         kind, name, version = match.groups()
+        if kind == "skill" and not is_vault_skill_name(name):
+            # Keep the original Release intact, but never advertise it under a different name.
+            continue
         _add_asset_version(catalog, kind, name, version, release)
 
     for section in ("skills", "plugins"):

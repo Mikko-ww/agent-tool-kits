@@ -64,6 +64,7 @@ agent-tool-kits/
 12. CLI tag 必须与 `pyproject.toml` 静态版本一致。
 13. 平台 registry 使用 OS 条件与环境变量模板，不得存展开后的绝对路径。
 14. 仓库文案中文优先；机器值保持英文。
+15. 金库技能（含独立技能和插件内置技能）都使用 `mk-<slug>`：小写英文字母、数字和单个连字符组成，完整名称最长 64 字符。技能目录与 `SKILL.md` 的 `name` 必须一致，并同步调用与交叉引用。独立技能的资产键、Release tag 中的技能名和归档根目录也必须一致；内置技能随插件发布，不单独登记或打 tag。仓库内部工作流、插件自身的资产名、外部收藏和 CLI 不采用此命名空间。项目技能目录若链接到金库技能，链接名和目标也要用新名。
 
 ## 5. 验证要求
 
@@ -86,7 +87,7 @@ unzip -p dist/atkits-*.whl atkits/platform_registry.json | python3 -m json.tool 
 1. 修改 Skill / Plugin / CLI。
 2. 更新版本号。
 3. 推送标签：
-   - `skill-<name>-v<version>`
+   - `skill-mk-<slug>-v<version>`
    - `plugin-<name>-v<version>`
    - `cli-v<version>`
 4. GitHub Actions 运行测试、打包、发布 Release。

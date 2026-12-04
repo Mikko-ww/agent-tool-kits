@@ -6,6 +6,9 @@ on:
       - main
     paths:
       - favorites.yaml
+      - profiles/global.yaml
+      - scripts/skill_names.py
+      - scripts/update_catalog.py
       - .github/workflows/refresh-catalog.yml
   workflow_call:
 

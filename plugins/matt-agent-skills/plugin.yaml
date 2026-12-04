@@ -14,6 +14,6 @@ displayName: Matt Agent Skills
 interface:
   displayName: Matt Agent Skills
   shortDescription: Agent engineering skill pack
-  longDescription: 面向 coding agent 的工程与生产力技能包，覆盖 grill → spec → tickets → implement 主链路，共 26 条 matt-* 技能。
+  longDescription: 面向 coding agent 的工程与生产力技能包，覆盖 grill → spec → tickets → implement 主链路，共 26 条 mk-matt-* 技能。
   developerName: agent-tool-kits
   category: Productivity

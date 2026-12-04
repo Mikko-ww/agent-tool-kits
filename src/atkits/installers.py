@@ -45,22 +45,24 @@ class Installer:
         self.home = home
         self.backup_store = backup_store or BackupStore(home)
 
-    def install(self, record: InstallTarget, package_dir: Path | None) -> InstallTarget:
+    def install(
+        self, record: InstallTarget, package_dir: Path | None, *, replace_existing: bool = True
+    ) -> InstallTarget:
         if record.strategy == "editable":
             source = record.source_path
             if source is None:
                 raise InstallConflict("editable target requires source_path")
-            self._install_symlink(record, source)
+            self._install_symlink(record, source, replace_existing)
             return record
         if record.strategy == "symlink":
             if package_dir is None:
                 raise InstallConflict("symlink target requires package_dir")
-            self._install_symlink(record, package_dir)
+            self._install_symlink(record, package_dir, replace_existing)
             return record
         if record.strategy == "copy":
             if package_dir is None:
                 raise InstallConflict("copy target requires package_dir")
-            return self._install_copy(record, package_dir)
+            return self._install_copy(record, package_dir, replace_existing)
         raise InstallConflict(f"unsupported strategy {record.strategy!r}")
 
     def uninstall(self, record: InstallTarget, consumers: Iterable[str]) -> InstallTarget:
@@ -105,10 +107,10 @@ class Installer:
             return sha256_tree(target) == record.content_sha256
         return False
 
-    def _install_symlink(self, record: InstallTarget, source: Path) -> None:
+    def _install_symlink(self, record: InstallTarget, source: Path, replace_existing: bool) -> None:
         target = record.target_path
         expected = source.resolve()
-        if target.exists() or target.is_symlink():
+        if replace_existing and (target.exists() or target.is_symlink()):
             if target.is_symlink() and target.resolve() == expected:
                 target.unlink()
             else:
@@ -127,9 +129,11 @@ class Installer:
                 f"Windows 创建符号链接权限不足（WinError 1314）。\n{hint}\n目标路径：{target}"
             ) from exc
 
-    def _install_copy(self, record: InstallTarget, package_dir: Path) -> InstallTarget:
+    def _install_copy(
+        self, record: InstallTarget, package_dir: Path, replace_existing: bool
+    ) -> InstallTarget:
         target = record.target_path
-        if target.exists() or target.is_symlink():
+        if replace_existing and (target.exists() or target.is_symlink()):
             if target.is_symlink() or not target.is_dir():
                 raise InstallConflict(f"target is not a managed copy: {target}")
             if sha256_tree(target) != record.content_sha256:

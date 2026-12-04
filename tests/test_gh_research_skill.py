@@ -7,9 +7,9 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-SKILL_DIR = REPO_ROOT / "skills" / "gh-research"
+SKILL_DIR = REPO_ROOT / "skills" / "mk-gh-research"
 KIT_CHECKER = (
-    REPO_ROOT / "skills" / "skill-smith" / "assets" / "dependency-kit" / "check_environment.py"
+    REPO_ROOT / "skills" / "mk-skill-smith" / "assets" / "dependency-kit" / "check_environment.py"
 )
 
 
@@ -26,7 +26,7 @@ def _load_module(name: str, path: Path):
 def skill_ops():
     return _load_module(
         "skill_ops_for_gh_research",
-        REPO_ROOT / "skills" / "skill-smith" / "scripts" / "skill_ops.py",
+        REPO_ROOT / "skills" / "mk-skill-smith" / "scripts" / "skill_ops.py",
     )
 
 
@@ -39,7 +39,7 @@ def test_frontmatter_matches_repo_intake_rules(skill_ops):
     text = (SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
     metadata, body, issues = skill_ops.parse_frontmatter(text)
     assert issues == []
-    assert metadata["name"] == "gh-research"
+    assert metadata["name"] == "mk-gh-research"
     assert metadata["metadata"]["version"] == "0.1.0"
     assert set(metadata) <= {"name", "description", "metadata"}
     assert len(body.splitlines()) <= 500
@@ -94,7 +94,7 @@ def test_top_level_references_all_exist():
 
 def test_evals_cover_new_guarantees():
     data = json.loads((SKILL_DIR / "evals" / "evals.json").read_text(encoding="utf-8"))
-    assert data["skill_name"] == "gh-research"
+    assert data["skill_name"] == "mk-gh-research"
     evals = data["evals"]
     assert len(evals) >= 5
     blob = json.dumps(evals, ensure_ascii=False)
@@ -110,17 +110,17 @@ def test_registered_in_collection():
 
     yaml = YAML(typ="safe", pure=True)
     profile = yaml.load((REPO_ROOT / "profiles" / "global.yaml").read_text(encoding="utf-8"))
-    entry = profile["assets"]["gh-research"]
+    entry = profile["assets"]["mk-gh-research"]
     assert entry["kind"] == "skill"
     assert entry["description"].strip()
 
 
 def test_skill_package_is_not_gitignored():
-    """落盘目录 gh-research/ 的忽略规则必须锚定根目录，不能误伤 skills/gh-research/。"""
+    """落盘目录 gh-research/ 的忽略规则必须锚定根目录，不能误伤 skills/mk-gh-research/。"""
     import subprocess
 
     result = subprocess.run(
-        ["git", "check-ignore", "-q", "skills/gh-research/SKILL.md"],
+        ["git", "check-ignore", "-q", "skills/mk-gh-research/SKILL.md"],
         cwd=REPO_ROOT,
         capture_output=True,
         check=False,
@@ -129,7 +129,7 @@ def test_skill_package_is_not_gitignored():
 
 
 def test_existing_searching_skill_is_untouched():
-    untouched = REPO_ROOT / "skills" / "searching-github-projects" / "SKILL.md"
+    untouched = REPO_ROOT / "skills" / "mk-searching-github-projects" / "SKILL.md"
     text = untouched.read_text(encoding="utf-8")
     assert "metadata:\n  version: 0.1.0" in text
     assert "gh-research" not in text
