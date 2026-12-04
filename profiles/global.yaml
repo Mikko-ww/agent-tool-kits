@@ -26,6 +26,9 @@ assets:
   project-learned-skills:
     kind: skill
     description: 从项目工作中提炼、复验并按需复用项目经验与流程技能
+  decision-first-reporting:
+    kind: skill
+    description: 让 Agent 在任务对话中向委托人汇报进展和验收、关键风险以及需要用户决定的事项
   atkits:
     kind: cli
     description: 跨平台安装和管理 Agent 技能与插件
