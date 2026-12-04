@@ -28,7 +28,7 @@ assets:
     description: 从项目工作中提炼、复验并按需复用项目经验与流程技能
   mk-decision-first-reporting:
     kind: skill
-    description: 让 Agent 在任务对话中向委托人汇报进展和验收、关键风险以及需要用户决定的事项
+    description: 在复杂任务的关键里程碑、交付验收或重大阻塞时向委托人简洁汇报
   atkits:
     kind: cli
     description: 跨平台安装和管理 Agent 技能与插件
