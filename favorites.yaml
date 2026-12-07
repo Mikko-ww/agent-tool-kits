@@ -35,3 +35,6 @@ external_skills:
   canvas-design:
     source: anthropics/skills
     description: 设计海报、宣传图等静态视觉作品，输出 PNG 或 PDF
+  huashu-design:
+    source: alchaincyf/huashu-design
+    description: 用 HTML 制作高保真交互原型、幻灯片、动画和可视化，并支持设计评审
