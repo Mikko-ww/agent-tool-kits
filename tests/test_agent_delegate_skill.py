@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -168,9 +169,595 @@ def test_acp_run_fails_without_falling_back(relay, tmp_path, monkeypatch, capsys
         pytest.fail("No CLI should even be selected for an ACP request.")
 
     monkeypatch.setattr(relay, "discover_binary", must_not_discover)
+    monkeypatch.setattr(
+        relay, "discover_acp", lambda _: {"status": "not_found", "hint": "not installed"}
+    )
     assert relay.main(["run", "--cwd", str(tmp_path), "--prompt", "read", *extra]) == 2
     assert json.loads(capsys.readouterr().out)["status"] == "blocked_transport"
     assert not relay.get_runs_dir().exists()
+
+
+@pytest.fixture
+def acp_worker(relay, tmp_path, monkeypatch):
+    program = tmp_path / "fake_acp.py"
+    program.write_text(
+        """
+import json, os, sys
+from pathlib import Path
+
+def recv():
+    return json.loads(sys.stdin.readline())
+
+def send(**fields):
+    print(json.dumps(dict(jsonrpc="2.0", **fields)), flush=True)
+
+def chunk(session, text):
+    send(method="session/update", params={"sessionId": session, "update": {
+        "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text},
+    }})
+
+req = recv()
+assert req["method"] == "initialize" and req["params"]["clientCapabilities"] == {}
+if os.getenv("STUB_ACP_BEHAVIOR") == "local_login":
+    login = Path(os.environ["GROK_HOME"]) / "auth.json"
+    assert login.is_symlink() and login.read_text() == "synthetic login"
+if os.getenv("STUB_ACP_BEHAVIOR") == "timeout":
+    sys.stdin.read()
+    sys.exit(0)
+if os.getenv("STUB_ACP_BEHAVIOR") == "malformed":
+    print("unexpected console log", flush=True)
+    sys.exit(0)
+send(id=req["id"], result={"protocolVersion": 1, "agentCapabilities": {
+    "loadSession": os.getenv("STUB_ACP_BEHAVIOR") != "unloadable",
+}})
+req = recv()
+session, state = "mock-session", Path.home() / "session"
+behavior = os.getenv("STUB_ACP_BEHAVIOR")
+if behavior == "unrelated_during_setup":
+    send(id="synthetic-side-response", result={"result": {}})
+assert req["params"]["mcpServers"] == []
+claude = "CLAUDE_CONFIG_DIR" in os.environ
+if claude:
+    assert req["params"]["_meta"]["claudeCode"]["options"] == {
+        "allowDangerouslySkipPermissions": False,
+    }
+mode = lambda value: {"id":"mode", "type":"select", "currentValue":value, "options":[
+    {"value":"default", "name":"Default"}, {"value":"plan", "name":"Plan"},
+]}
+if req["method"] == "session/new":
+    assert not state.exists()
+elif req["method"] == "session/load":
+    assert req["params"]["sessionId"] == session
+    assert state.read_text() == "persisted"
+    chunk(session, "do not duplicate replay")
+    if os.getenv("STUB_ACP_BEHAVIOR") == "different_id":
+        session = "incorrect-session"
+else:
+    raise AssertionError(req["method"])
+send(id=req["id"], result={"sessionId": session, "configOptions": [mode("default")]})
+if claude:
+    req = recv()
+    assert req["method"] == "session/set_config_option"
+    assert req["params"] == {"sessionId":session, "configId":"mode", "value":"plan"}
+    value = "plan" if os.getenv("STUB_ACP_BEHAVIOR") != "no_plan" else "default"
+    send(id=req["id"], result={"configOptions":[mode(value)]})
+req = recv()
+assert req["method"] == "session/prompt"
+assert req["params"]["sessionId"] == session
+if os.getenv("STUB_ACP_BEHAVIOR") == "long_output":
+    for _ in range(1000):
+        chunk(session, "text ")
+send(id="approval", method="session/request_permission", params={"options":[
+    {"kind":"allow_once", "optionId":"yes"}, {"kind":"reject_once", "optionId":"no"},
+]})
+assert recv()["result"]["outcome"] == {"outcome":"selected", "optionId":"no"}
+send(id="file", method="fs/write_text_file", params={"path":"forbidden", "content":"bad"})
+assert recv()["error"]["code"] == -32601
+chunk("another-session", "ignore this")
+first = not state.exists()
+chunk(session, "first answer" if first else "continued")
+state.write_text("persisted")
+if behavior in ("unrelated_then_complete", "unrelated_then_error", "unrelated_only", "two_unrelated"):
+    send(id="synthetic-side-response", result={"result": {}})
+    # An extension notification is not the real prompt response, even if it says end_turn.
+    send(method="_x.ai/session/prompt_complete", params={"sessionId": session, "stopReason": "end_turn"})
+    if behavior == "unrelated_then_error":
+        send(id=req["id"], error={"code": -32055, "message": "synthetic matched error"})
+        sys.exit(0)
+    if behavior == "unrelated_only":
+        # The relay must wait for the original deadline, not send another prompt.
+        assert sys.stdin.readline() == ""
+        sys.exit(0)
+    if behavior == "two_unrelated":
+        send(id="another-side-response", result={"result": {}})
+elif behavior == "wrong_integer_id":
+    send(id=req["id"] - 1, result={"result": {}})
+elif behavior == "stringified_prompt_id":
+    send(id=str(req["id"]), result={"result": {}})
+elif behavior == "foreign_error_frame":
+    send(id="synthetic-side-response", error={"code": -32603})
+elif behavior == "foreign_prompt_completion":
+    send(id="synthetic-side-response", result={"stopReason": "end_turn"})
+stop = "max_tokens" if first and os.getenv("STUB_ACP_BEHAVIOR") == "limited_first" else "end_turn"
+send(id=req["id"], result={"stopReason":stop})
+""",
+        encoding="utf-8",
+    )
+    discoveries = []
+    monkeypatch.setattr(
+        relay,
+        "discover_acp",
+        lambda agent: discoveries.append(agent) or {"status": "available", "path": str(program)},
+    )
+    monkeypatch.setattr(
+        relay.acp_client,
+        "readonly_command",
+        lambda *args: [sys.executable, str(program)],
+    )
+    monkeypatch.setattr(
+        relay, "discover_binary", lambda _: pytest.fail("ACP must not fall back to CLI")
+    )
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    relay.get_config_path().write_text(
+        json.dumps(
+            {
+                "enabled_agents": ["grok", "claude"],
+                "priority": {"default": ["grok", "claude"]},
+                "agent_defaults": {
+                    agent: {"env_allowlist": ["STUB_ACP_BEHAVIOR"]} for agent in ("grok", "claude")
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    return ["run", "--transport", "acp", "--cwd", str(workspace), "--prompt", "read"], discoveries
+
+
+@pytest.mark.parametrize(("options", "agent"), [([], "grok"), (["--agent", "claude"], "claude")])
+def test_acp_new_and_resume_use_same_session(relay, acp_worker, capsys, options, agent):
+    argv, discoveries = acp_worker
+    assert relay.main([*argv, *options]) == 0
+    first = json.loads(capsys.readouterr().out)
+    assert first["agent"] == agent and discoveries == [agent]
+    assert first["mode"] == "ro" and first["transport"] == "acp"
+    assert first["summary"] == "first answer"
+    events = [
+        json.loads(line) for line in Path(first["artifacts"]["acp_events"]).read_text().splitlines()
+    ]
+    assert {e["kind"] for e in events} >= {
+        "initialized",
+        "session_created",
+        "permission_denied",
+        "client_method_refused",
+    }
+    resume = ["resume", "--task", first["task_id"], "--prompt", "again"]
+    for overrides in (["--mode", "edit"], ["--session-id", "new"], ["--max-budget-usd", "1"]):
+        assert relay.main([*resume, *overrides]) == 2
+        assert json.loads(capsys.readouterr().out)["status"] == "blocked_transport"
+    assert discoveries == [agent]
+    assert relay.main(resume) == 0
+    loaded = json.loads(capsys.readouterr().out)
+    assert loaded["summary"] == "continued"
+    assert loaded["session_id"] == first["session_id"]
+    assert loaded["turn"] == 2 and loaded["transport"] == "acp"
+
+
+@pytest.mark.parametrize("behavior", ["unloadable", "different_id", "malformed", "timeout"])
+def test_acp_resume_failure_never_starts_new_session(
+    relay, acp_worker, capsys, monkeypatch, behavior
+):
+    argv, discoveries = acp_worker
+    assert relay.main(argv) == 0
+    first = json.loads(capsys.readouterr().out)
+    monkeypatch.setenv("STUB_ACP_BEHAVIOR", behavior)
+    assert (
+        relay.main(["resume", "--task", first["task_id"], "--prompt", "again", "--timeout", "1"])
+        == 1
+    )
+    failed = json.loads(capsys.readouterr().out)
+    assert failed["status"] == ("timeout" if behavior == "timeout" else "error")
+    assert failed["session_id"] == first["session_id"]
+    assert "session_created" not in Path(failed["artifacts"]["acp_events"]).read_text()
+    assert discoveries == ["grok", "grok"]
+
+
+def test_acp_rejects_unsupported_boundaries_before_discovery(relay, acp_worker, capsys):
+    argv, discoveries = acp_worker
+    for overrides in (
+        ["--mode", "edit"],
+        ["--worktree"],
+        ["--model", "m"],
+        ["--allowed-tools", "Read"],
+        ["--agent", "codex"],
+    ):
+        assert relay.main([*argv, *overrides]) == 2
+        capsys.readouterr()
+    assert not discoveries and not relay.get_runs_dir().exists()
+
+
+def test_claude_acp_fails_before_prompt_when_plan_is_not_confirmed(
+    relay, acp_worker, capsys, monkeypatch
+):
+    argv, _ = acp_worker
+    monkeypatch.setenv("STUB_ACP_BEHAVIOR", "no_plan")
+    assert relay.main([*argv, "--agent", "claude"]) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert "did not confirm plan mode" in report["error_reason"]
+    assert report["session_id"] is None
+
+
+def test_native_acp_can_be_enabled_only_for_one_agents_read_only_mode(
+    relay, acp_worker, capsys, monkeypatch
+):
+    argv, discovered = acp_worker
+    argv = [argv[0], *argv[3:]]
+    set_grok = ["config", "set", "--agent-default", "grok", "--ro-transport"]
+    assert relay.main([*set_grok, "acp"]) == 0
+    assert relay.main(["config", "set", "--agent-default", "claude", "--transport", "cli"]) == 0
+    capsys.readouterr()
+    assert relay.main(["config", "show"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["effective_transport"] == {
+        "default": {"grok": "cli", "claude": "cli"},
+        "ro": {"grok": "acp", "claude": "cli"},
+    }
+    assert relay.main(argv) == 0
+    first = json.loads(capsys.readouterr().out)
+    assert first["agent"] == "grok" and first["transport"] == "acp"
+    assert first["routing_attempts"][0]["transport"] == "acp"
+
+    cli_calls = []
+    monkeypatch.setattr(
+        relay,
+        "discover_binary",
+        lambda agent: cli_calls.append(agent) or {"status": "available", "path": "/stub"},
+    )
+    monkeypatch.setattr(
+        relay,
+        "execute_subprocess",
+        lambda **_: (
+            0,
+            '{"type":"result","session_id":"cli-session","result":"reviewed"}',
+            "",
+            False,
+            0.1,
+        ),
+    )
+    for override, expected in (
+        (["--agent", "claude"], "claude"),
+        (["--mode", "edit"], "grok"),
+        (["--transport", "cli"], "grok"),
+    ):
+        assert relay.main([*argv, *override]) == 0
+        info = json.loads(capsys.readouterr().out)
+        assert info["agent"] == expected and info["transport"] == "cli"
+    assert discovered == ["grok"] and cli_calls == ["claude", "grok", "grok"]
+    assert relay.main([*set_grok, "default"]) == 0
+    capsys.readouterr()
+    assert relay.main(["resume", "--task", first["task_id"], "--prompt", "again"]) == 0
+    resumed = json.loads(capsys.readouterr().out)
+    assert resumed["transport"] == "acp" and resumed["session_id"] == first["session_id"]
+
+
+@pytest.mark.parametrize("agent", ["claude", "codex"])
+def test_cannot_configure_non_native_acp_as_read_only_transport(relay, capsys, agent):
+    assert relay.main(["config", "set", "--agent-default", agent, "--ro-transport", "acp"]) == 2
+    assert "requires native ACP" in json.loads(capsys.readouterr().out)["error"]
+    assert not relay.get_config_path().exists()
+
+
+def test_mixed_route_can_select_next_agents_cli_before_launch(
+    relay, acp_worker, monkeypatch, capsys
+):
+    explicit, _ = acp_worker
+    implicit = [explicit[0], *explicit[3:]]
+    assert relay.main(["config", "set", "--agent-default", "grok", "--ro-transport", "acp"]) == 0
+    capsys.readouterr()
+    apis = []
+    monkeypatch.setattr(
+        relay,
+        "discover_acp",
+        lambda agent: apis.append(agent) or {"status": "sandbox_unavailable"},
+    )
+    binaries = []
+    monkeypatch.setattr(
+        relay,
+        "discover_binary",
+        lambda agent: binaries.append(agent) or {"status": "available", "path": "/stub"},
+    )
+    monkeypatch.setattr(
+        relay,
+        "execute_subprocess",
+        lambda **_: (
+            0,
+            '{"type":"result","session_id":"cli-session","result":"reviewed"}',
+            "",
+            False,
+            0.1,
+        ),
+    )
+    assert relay.main(explicit) == 2
+    assert not binaries and apis == ["grok"]
+    assert json.loads(capsys.readouterr().out)["status"] == "blocked_transport"
+    assert relay.main(implicit) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert apis == ["grok", "grok"] and binaries == ["claude"]
+    assert result["agent"] == "claude" and result["transport"] == "cli"
+    assert result["routing_attempts"][0]["status"] == "sandbox_unavailable"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Grok native ACP login uses macOS permissions")
+def test_grok_acp_login_is_opt_in_scoped_and_revocable(
+    relay,
+    acp_worker,
+    monkeypatch,
+    capsys,
+):
+    argv, _ = acp_worker
+    native_home = Path.home() / ".grok"
+    native_home.mkdir()
+    source = native_home / "auth.json"
+    source.write_text("synthetic login", encoding="utf-8")
+    source.chmod(0o600)
+    monkeypatch.setenv("STUB_ACP_BEHAVIOR", "local_login")
+    config = ["config", "set", "--agent-default", "grok", "--acp-auth"]
+    assert relay.main([*config, "local-login"]) == 0
+    capsys.readouterr()
+    assert relay.main(argv) == 0
+    first = json.loads(capsys.readouterr().out)
+    alias = Path(first["artifacts"]["run_dir"]) / "acp-home/auth.json"
+    assert not alias.is_symlink() and not alias.exists()
+    resume = ["resume", "--task", first["task_id"], "--prompt", "again"]
+    assert relay.main(resume) == 0
+    assert not alias.is_symlink() and not alias.exists()
+    assert source.read_text(encoding="utf-8") == "synthetic login"
+    assert relay.main([*config, "env"]) == 0
+    capsys.readouterr()
+    assert relay.main(resume) == 2
+    assert "no longer opted in" in json.loads(capsys.readouterr().out)["error"]
+
+
+@pytest.mark.parametrize("override", ["GROK_CLI_CHAT_PROXY_BASE_URL", "https_proxy", "XAI_API_KEY"])
+def test_grok_acp_local_login_refuses_inherited_route_or_auth_overrides(
+    relay,
+    acp_worker,
+    monkeypatch,
+    capsys,
+    override,
+):
+    argv, _ = acp_worker
+    assert (
+        relay.main(
+            [
+                "config",
+                "set",
+                "--agent-default",
+                "grok",
+                "--acp-auth",
+                "local-login",
+                "--env-allowlist",
+                override,
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    monkeypatch.setenv(override, "synthetic-sensitive-value")
+
+    def must_not_start(**_):
+        pytest.fail("An override must be rejected before the ACP adapter starts.")
+
+    monkeypatch.setattr(relay.acp_client, "run_readonly_turn", must_not_start)
+    assert relay.main(argv) == 1
+    raw = capsys.readouterr().out
+    result = json.loads(raw)
+    assert override in result["error_reason"]
+    assert "synthetic-sensitive-value" not in raw
+    assert not (Path(result["artifacts"]["run_dir"]) / "acp-home/auth.json").exists()
+
+
+def test_acp_can_resume_a_session_created_before_first_turn_hit_limit(
+    relay,
+    acp_worker,
+    monkeypatch,
+    capsys,
+):
+    argv, _ = acp_worker
+    monkeypatch.setenv("STUB_ACP_BEHAVIOR", "limited_first")
+    assert relay.main(argv) == 1
+    first = json.loads(capsys.readouterr().out)
+    assert first["status"] == "error"
+    assert "max_tokens" in first["error_reason"]
+    assert first["session_id"] == "mock-session"
+    assert relay.main(["resume", "--task", first["task_id"], "--prompt", "finish"]) == 0
+    resumed = json.loads(capsys.readouterr().out)
+    assert resumed["session_id"] == first["session_id"]
+    assert resumed["summary"] == "continued"
+    events = Path(resumed["artifacts"]["acp_events"]).read_text()
+    assert "session_loaded" in events and "session_created" not in events
+
+
+def test_acp_event_limit_does_not_hide_denials_or_completion(
+    relay,
+    acp_worker,
+    monkeypatch,
+    capsys,
+):
+    argv, _ = acp_worker
+    monkeypatch.setenv("STUB_ACP_BEHAVIOR", "long_output")
+    assert relay.main(argv) == 0
+    result = json.loads(capsys.readouterr().out)
+    events_file = Path(result["artifacts"]["acp_events"])
+    events = [json.loads(line) for line in events_file.read_text().splitlines()]
+    assert len(events) <= relay.acp_client.MAX_EVENTS + 2
+    assert {"kind": "prompt_finished", "stop_reason": "end_turn"} in events
+    truncated = next(event for event in events if event["kind"] == "events_truncated")
+    assert truncated["dropped"] > 0
+    assert truncated["permission_denied"] == truncated["client_method_refused"] == 1
+    assert any("denied" in message for message in result["policy_warnings"])
+    assert any("refused" in message for message in result["policy_warnings"])
+    assert any("truncated" in message for message in result["policy_warnings"])
+
+
+def test_grok_acp_ignores_one_unrelated_result_then_accepts_matching_prompt_response(
+    relay,
+    acp_worker,
+    monkeypatch,
+    capsys,
+):
+    argv, _ = acp_worker
+    monkeypatch.setenv("STUB_ACP_BEHAVIOR", "unrelated_then_complete")
+    assert relay.main(argv) == 0
+    first = json.loads(capsys.readouterr().out)
+    assert first["status"] == "ok" and first["summary"] == "first answer"
+    assert relay.main(["resume", "--task", first["task_id"], "--prompt", "continue"]) == 0
+    resumed = json.loads(capsys.readouterr().out)
+    assert resumed["session_id"] == first["session_id"] and resumed["summary"] == "continued"
+    for report in (first, resumed):
+        raw = Path(report["artifacts"]["acp_events"]).read_text()
+        events = [json.loads(line) for line in raw.splitlines()]
+        assert events.count({"kind": "grok_unrelated_prompt_result_ignored"}) == 1
+        assert events[-1] == {"kind": "prompt_finished", "stop_reason": "end_turn"}
+        assert "synthetic-side-response" not in raw
+
+
+@pytest.mark.parametrize(
+    ("behavior", "status", "error"),
+    [
+        ("unrelated_then_error", "error", "ACP session/prompt failed (error -32055)"),
+        ("unrelated_only", "timeout", "ACP turn timed out"),
+        ("two_unrelated", "error", "Unexpected ACP response ID"),
+    ],
+)
+def test_grok_acp_unrelated_result_cannot_report_success_without_matching_reply(
+    relay,
+    acp_worker,
+    monkeypatch,
+    capsys,
+    behavior,
+    status,
+    error,
+):
+    argv, _ = acp_worker
+    monkeypatch.setenv("STUB_ACP_BEHAVIOR", behavior)
+    assert relay.main([*argv, "--timeout", "2"]) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["status"] == status
+    assert error in report["error_reason"]
+    events = Path(report["artifacts"]["acp_events"]).read_text()
+    assert "grok_unrelated_prompt_result_ignored" in events
+    assert "prompt_finished" not in events
+
+
+@pytest.mark.parametrize(
+    ("agent", "behavior", "waiting_for"),
+    [
+        ("claude", "unrelated_then_complete", "session/prompt"),
+        ("grok", "unrelated_during_setup", "session/new"),
+        ("grok", "wrong_integer_id", "session/prompt"),
+        ("grok", "stringified_prompt_id", "session/prompt"),
+        ("grok", "foreign_error_frame", "session/prompt"),
+        ("grok", "foreign_prompt_completion", "session/prompt"),
+    ],
+)
+def test_acp_rejects_unrelated_results_outside_the_exact_grok_exception(
+    relay,
+    acp_worker,
+    monkeypatch,
+    capsys,
+    agent,
+    behavior,
+    waiting_for,
+):
+    argv, _ = acp_worker
+    monkeypatch.setenv("STUB_ACP_BEHAVIOR", behavior)
+    assert relay.main([*argv, "--agent", agent]) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["status"] == "error"
+    assert f"Unexpected ACP response ID while waiting for {waiting_for}" in report["error_reason"]
+    assert (
+        "grok_unrelated_prompt_result_ignored"
+        not in Path(report["artifacts"]["acp_events"]).read_text()
+    )
+
+
+def test_cli_only_config_save_and_acp_rollback_do_not_emit_new_keys(relay, capsys):
+    config = ["config", "set"]
+
+    def read_saved():
+        return relay.parse_jsonc(relay.get_config_path().read_text(encoding="utf-8"))
+
+    def assert_compatible(saved):
+        # Released 0.1.0 rejects unknown per-agent keys, including null keys.
+        keys_0_1_0 = {
+            "grok": {"transport", "model", "effort", "max_turns", "env_allowlist"},
+            "claude": {"transport", "model", "effort", "max_budget_usd", "env_allowlist"},
+            "codex": {"transport", "model", "effort", "env_allowlist"},
+        }
+        for agent, params in saved["agent_defaults"].items():
+            assert set(params) <= keys_0_1_0[agent]
+        assert saved["enabled_agents"] == ["grok", "claude"]
+
+    assert relay.main([*config, "--enabled", "grok,claude", "--priority", "grok,claude"]) == 0
+    assert_compatible(read_saved())
+    grok = [*config, "--agent-default", "grok"]
+    assert relay.main([*grok, "--ro-transport", "acp", "--acp-auth", "local-login"]) == 0
+    current = read_saved()["agent_defaults"]["grok"]
+    assert current["ro_transport"] == "acp" and current["acp_auth"] == "local-login"
+    assert relay.main([*grok, "--ro-transport", "default", "--acp-auth", "env"]) == 0
+    assert_compatible(read_saved())
+    capsys.readouterr()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="ACP seatbelt is macOS-only")
+def test_acp_real_sandbox_blocks_direct_project_and_relay_writes(relay, tmp_path):
+    project = tmp_path / "workspace"
+    state_dir = tmp_path / "state"
+    home, scratch = state_dir / "provider", state_dir / "scratch"
+    for path in (project, state_dir, home, scratch):
+        path.mkdir()
+    login = tmp_path / "original-login"
+    login.write_text("synthetic credential", encoding="utf-8")
+    (home / "auth.json").symlink_to(login)
+    with pytest.raises(ValueError, match="overlap"):
+        relay.acp_client.readonly_command(["/usr/bin/true"], home, project, project)
+    cmd = relay.acp_client.readonly_command(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+from pathlib import Path
+for name in sys.argv[1:4]:
+    try:
+        Path(name).write_text("forbidden")
+    except PermissionError:
+        pass
+    else:
+        raise RuntimeError("write wasn't blocked")
+for name in sys.argv[4:]:
+    Path(name).write_text("allowed")
+""",
+            str(project / "bad"),
+            str(state_dir / "bad"),
+            str(home / "auth.json"),
+            str(home / "ok"),
+            str(scratch / "ok"),
+        ],
+        home,
+        scratch,
+        project,
+    )
+    proc = subprocess.run(cmd, cwd=project, capture_output=True, timeout=5, text=True, check=False)
+    if "sandbox_apply: Operation not permitted" in proc.stderr:
+        pytest.skip(
+            "host sandbox disallows the nested macOS sandbox; run this test on macOS outside it"
+        )
+    assert proc.returncode == 0, proc.stderr
+    assert not (project / "bad").exists() and not (state_dir / "bad").exists()
+    assert login.read_text(encoding="utf-8") == "synthetic credential"
+    assert (home / "ok").read_text() == (scratch / "ok").read_text() == "allowed"
 
 
 @pytest.mark.parametrize(

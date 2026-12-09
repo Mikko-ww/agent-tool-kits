@@ -42,6 +42,7 @@ _SCRIPT_DIR = Path(__file__).resolve().parent
 if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
+import acp_client
 from acp_client import _kill_proc_tree, _path_within, _terminate_proc_tree
 
 try:
@@ -53,11 +54,39 @@ SKILL_NAME = "mk-agent-delegate"
 SCHEMA_VERSION = "0.4.0"
 SUPPORTED_AGENTS = ("grok", "claude", "codex")
 SUPPORTED_MODES = ("ro", "edit", "auto")
-# Keep the old value readable so existing config and task metadata report a clear error.
 SUPPORTED_TRANSPORTS = ("cli", "acp")
-ACP_BLOCKED_MESSAGE = (
-    "ACP is disabled in this release: its permission callbacks are not a process sandbox. "
-    "Start a new task with --transport cli."
+ACP_EXPLICIT_MESSAGE = (
+    "Legacy transport config cannot enable ACP. Use --transport acp, "
+    "opt in to native ACP with --ro-transport acp, or use --transport cli."
+)
+ACP_LEGACY_MESSAGE = "This task predates the ACP read-only policy; start a new ACP task."
+ACP_PROVIDER_HOME = {"grok": "GROK_HOME", "claude": "CLAUDE_CONFIG_DIR"}
+NATIVE_ACP_AGENTS = frozenset({"grok"})
+ACP_AUTH_MODES = ("env", "local-login")
+# A borrowed subscription login is for the native service, not inherited
+# proxy, alternate provider, or authentication overrides.
+GROK_ACP_LOCAL_LOGIN_CONFLICTS = frozenset(
+    {
+        "GROK_CLI_CHAT_PROXY_BASE_URL",
+        "GROK_MODELS_BASE_URL",
+        "GROK_MODELS_LIST_URL",
+        "GROK_XAI_API_BASE_URL",
+        "GROK_XAI_API_URL",
+        "XAI_API_BASE_URL",
+        "XAI_BASE_URL",
+        "XAI_API_KEY",
+        "GROK_CODE_XAI_API_KEY",
+        "GROK_WS_URL",
+        "GROK_WS_ORIGIN",
+        "GROK_AUTH_PROVIDER_COMMAND",
+        "GROK_OIDC_ISSUER",
+        "GROK_OIDC_CLIENT_ID",
+        "GROK_CONFIG",
+        "GROK_CONFIG_PATH",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+    }
 )
 
 ENV_STATE_HOME = "MK_AGENT_DELEGATE_HOME"
@@ -78,9 +107,17 @@ CONFIG_ALLOWED_KEYS = frozenset(
     }
 )
 AGENT_DEFAULT_ALLOWED_KEYS: dict[str, tuple[str, ...]] = {
-    "grok": ("transport", "model", "effort", "max_turns", "env_allowlist"),
-    "claude": ("transport", "model", "effort", "max_budget_usd", "env_allowlist"),
-    "codex": ("transport", "model", "effort", "env_allowlist"),
+    "grok": (
+        "transport",
+        "ro_transport",
+        "acp_auth",
+        "model",
+        "effort",
+        "max_turns",
+        "env_allowlist",
+    ),
+    "claude": ("transport", "ro_transport", "model", "effort", "max_budget_usd", "env_allowlist"),
+    "codex": ("transport", "ro_transport", "model", "effort", "env_allowlist"),
 }
 
 # No generic credentials, shell startup overrides, or arbitrary environment prefixes.
@@ -1413,6 +1450,108 @@ def build_worker_env(cfg: dict[str, Any], agent: str, task_id: str, depth: int) 
     return env
 
 
+def discover_acp(adapter: str) -> dict[str, Any]:
+    """Inspect a local adapter without executing it or installing dependencies."""
+    if adapter not in ACP_PROVIDER_HOME:
+        return {"status": "disabled_by_policy", "hint": "ACP supports Grok and Claude only."}
+    if sys.platform != "darwin" or not os.access(acp_client.SANDBOX_EXEC, os.X_OK):
+        return {"status": "sandbox_unavailable", "hint": "ACP requires macOS sandbox-exec."}
+    if adapter == "grok":
+        return discover_binary("grok")
+    path = shutil.which("claude-agent-acp", path=build_child_path(os.environ.get("PATH", "")))
+    if not path:
+        return {
+            "status": "not_found",
+            "hint": "Install claude-agent-acp separately and put it on PATH.",
+        }
+    return {"status": "available", "path": str(Path(path).resolve())}
+
+
+def prepare_acp_launch(
+    *,
+    binary: str,
+    agent: str,
+    run_dir: Path,
+    workspace: Path,
+    env: dict[str, str],
+    resume: bool,
+) -> tuple[list[str], dict[str, str]]:
+    state, scratch = run_dir / "acp-home", run_dir / "acp-tmp"
+    if resume and (not state.is_dir() or not scratch.is_dir()):
+        raise ValueError("ACP task state is missing; refusing to recreate it during resume.")
+    state, scratch = ensure_private_dir(state), ensure_private_dir(scratch)
+    # Never make the user's actual provider config or the entire task record writable.
+    # Do not seed this HOME with credential files or settings from the real HOME.
+    for name in ("HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"):
+        env[name] = str(state)
+    for name in ("TMPDIR", "TMP", "TEMP", "XDG_RUNTIME_DIR"):
+        env[name] = str(scratch)
+    env[ACP_PROVIDER_HOME[agent]] = str(state)
+    argv = [binary, "agent", "--no-leader", "stdio"] if agent == "grok" else [binary]
+    return acp_client.readonly_command(argv, state, scratch, workspace), env
+
+
+def acp_option_error(args: argparse.Namespace, *effective_options: Any) -> str | None:
+    if any(
+        value is not None
+        for value in (
+            args.model,
+            args.effort,
+            args.max_turns,
+            args.max_budget_usd,
+            args.allowed_tools,
+            *effective_options,
+        )
+    ):
+        return (
+            "ACP does not apply CLI model, effort, turn, budget, or tool overrides. "
+            "Clear those options or use CLI."
+        )
+    return None
+
+
+@contextlib.contextmanager
+def grok_acp_login_link(env: dict[str, str], auth_mode: str) -> Iterator[None]:
+    """Optionally lend only Grok's native login, without reading or copying it in relay."""
+    if auth_mode != "local-login":
+        yield
+        return
+    conflicts = sorted(
+        name
+        for name, value in env.items()
+        if value.strip() and name.upper() in GROK_ACP_LOCAL_LOGIN_CONFLICTS
+    )
+    if conflicts:
+        raise ValueError(
+            "Grok ACP local-login cannot use inherited proxy, endpoint or auth overrides: "
+            + ", ".join(conflicts)
+            + ". Clear them for this run or switch to ACP auth mode env."
+        )
+    source = Path.home() / ".grok/auth.json"
+    try:
+        st = source.lstat()
+    except OSError:
+        raise ValueError("Grok local login is missing; sign in or use ACP auth mode env.") from None
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+        raise ValueError("Grok local login must be a private, user-owned regular file.")
+    source = source.resolve(strict=True)
+    provider_state = Path(env["GROK_HOME"])
+    if _path_within(source, provider_state) or _path_within(source, Path(env["TMPDIR"])):
+        raise ValueError("Grok local login must be outside the writable ACP state directories.")
+    link = provider_state / "auth.json"
+    context = "Grok local login could not be linked; check the isolated ACP task state."
+    try:
+        link.symlink_to(source)
+    except OSError:
+        raise ValueError(context) from None
+    try:
+        # Avoid eagerly refreshing the original login when only borrowing it for one turn.
+        env["GROK_AUTH_EARLY_INVALIDATION_SECS"] = "0"
+        yield
+    finally:
+        link.unlink(missing_ok=True)
+
+
 def _decode_partial(val: Any) -> str:
     if isinstance(val, bytes):
         return val.decode("utf-8", errors="replace")
@@ -1525,6 +1664,97 @@ def execute_subprocess(
     return rc, stdout or "", stderr or "", timed_out, duration_s
 
 
+def execute_worker_turn(
+    *,
+    agent: str,
+    transport: str,
+    cmd: list[str],
+    cwd: Path,
+    env: dict[str, str],
+    stdin_payload: str | None,
+    prompt: str,
+    session_id: str | None,
+    acp_auth: str,
+    timeout_s: int,
+    last_message_path: Path,
+    stdout_log_path: Path,
+    stderr_log_path: Path,
+) -> tuple[tuple[int, str, str, bool, float], tuple[Any, ...], Path | None]:
+    events_path = None
+    if transport == "acp":
+        try:
+            with grok_acp_login_link(env, acp_auth if agent == "grok" else "env"):
+                outcome = acp_client.run_readonly_turn(
+                    cmd=cmd,
+                    cwd=cwd,
+                    env=env,
+                    prompt=prompt,
+                    agent=agent,
+                    session_id=session_id,
+                    timeout_s=timeout_s,
+                )
+        except (OSError, ValueError) as exc:
+            outcome = {
+                "exit_code": -1,
+                "message": "",
+                "stderr": "",
+                "timed_out": False,
+                "duration_s": 0.0,
+                "session_id": session_id,
+                "events": [],
+                "audit_counts": {},
+                "events_dropped": 0,
+                "error": (
+                    str(exc)
+                    if isinstance(exc, ValueError)
+                    else "Failed to start the ACP adapter under sandbox-exec or clean its login link."
+                ),
+            }
+        message = outcome["message"]
+        if message:
+            write_text_atomic(last_message_path, message)
+        events_path = last_message_path.with_name(
+            last_message_path.name.removesuffix(".last.txt") + ".acp.jsonl"
+        )
+        write_text_atomic(events_path, "".join(json.dumps(e) + "\n" for e in outcome["events"]))
+        stderr = outcome["stderr"]
+        error = outcome["error"]
+        if error:
+            stderr = f"{stderr.rstrip()}\n{error}" if stderr else error
+        execution = (
+            outcome["exit_code"],
+            "",
+            stderr,
+            outcome["timed_out"],
+            outcome["duration_s"],
+        )
+        warnings = []
+        if outcome["audit_counts"].get("permission_denied"):
+            warnings.append("ACP denied one or more adapter permission requests.")
+        if outcome["audit_counts"].get("client_method_refused"):
+            warnings.append("ACP refused one or more unsupported client callbacks.")
+        if outcome["events_dropped"]:
+            warnings.append(
+                f"ACP event log truncated ({outcome['events_dropped']} events omitted)."
+            )
+        parsed = (outcome["session_id"], message, None, bool(error), error, warnings)
+    else:
+        try:
+            execution = execute_subprocess(
+                cmd=cmd,
+                cwd=cwd,
+                env=env,
+                stdin_payload=stdin_payload,
+                timeout_s=timeout_s,
+            )
+        except OSError as exc:
+            execution = (-1, "", f"Failed to execute worker CLI: {exc}", False, 0.0)
+        parsed = parse_worker_output(agent, execution[1], last_message_path)
+    write_text_atomic(stdout_log_path, execution[1])
+    write_text_atomic(stderr_log_path, execution[2])
+    return execution, parsed, events_path
+
+
 def truncate_summary(text: str, full_output_path: Path) -> str:
     clean = text.strip()
     if len(clean) <= MAX_SUMMARY_CHARS:
@@ -1633,6 +1863,8 @@ def make_default_config() -> dict[str, Any]:
         "agent_defaults": {
             "grok": {
                 "transport": None,
+                "ro_transport": None,
+                "acp_auth": "env",
                 "model": None,
                 "effort": None,
                 "max_turns": None,
@@ -1640,12 +1872,19 @@ def make_default_config() -> dict[str, Any]:
             },
             "claude": {
                 "transport": None,
+                "ro_transport": None,
                 "model": None,
                 "effort": None,
                 "max_budget_usd": None,
                 "env_allowlist": [],
             },
-            "codex": {"transport": None, "model": None, "effort": None, "env_allowlist": []},
+            "codex": {
+                "transport": None,
+                "ro_transport": None,
+                "model": None,
+                "effort": None,
+                "env_allowlist": [],
+            },
         },
     }
 
@@ -1835,10 +2074,20 @@ def normalize_and_validate_config(raw: dict[str, Any]) -> dict[str, Any]:
                 if k not in ag_val or ag_val[k] is None:
                     continue
                 v = ag_val[k]
-                if k == "transport":
+                if k in ("transport", "ro_transport"):
                     if not isinstance(v, str) or v not in SUPPORTED_TRANSPORTS:
                         raise ValueError(
-                            f"`agent_defaults.{ag}.transport` must be one of {SUPPORTED_TRANSPORTS}, got {v!r}."
+                            f"`agent_defaults.{ag}.{k}` must be one of {SUPPORTED_TRANSPORTS}."
+                        )
+                    if k == "ro_transport" and v == "acp" and ag not in NATIVE_ACP_AGENTS:
+                        raise ValueError(
+                            f"`--ro-transport acp` requires native ACP; unavailable for {ag}."
+                        )
+                    cfg["agent_defaults"][ag][k] = v
+                elif k == "acp_auth":
+                    if not isinstance(v, str) or v not in ACP_AUTH_MODES:
+                        raise ValueError(
+                            "`agent_defaults.grok.acp_auth` must be env or local-login."
                         )
                     cfg["agent_defaults"][ag][k] = v
                 elif k == "env_allowlist":
@@ -1876,6 +2125,13 @@ def render_config_jsonc(cfg: dict[str, Any]) -> str:
     norm = normalize_and_validate_config(cfg)
     ad = norm["agent_defaults"]
     jd = lambda v: json.dumps(v, ensure_ascii=False, allow_nan=False)
+
+    # Don't make a CLI-only configuration unreadable by earlier releases
+    # merely because this version saved or reformatted it.
+    def ro_transport_lines(agent: str) -> list[str]:
+        value = ad[agent]["ro_transport"]
+        return [f'      "ro_transport": {jd(value)}, // 仅 ro'] if value is not None else []
+
     schema_lines = [f'  "$schema": {jd(norm["$schema"])},', ""] if "$schema" in norm else []
     lines = [
         "{",
@@ -1895,7 +2151,7 @@ def render_config_jsonc(cfg: dict[str, Any]) -> str:
         f'    "ro": {jd(norm["priority"]["ro"])}',
         "  },",
         "",
-        '  // 当前只运行 "cli"；旧 "acp" 配置可读取，但运行时会明确拒绝',
+        '  // 全局默认用 "cli"；ACP 可逐次启用，或为支持原生 ACP 的 Agent 单独设置只读传输',
         f'  "default_transport": {jd(norm["default_transport"])},',
         "",
         "  // 各 Agent 专属默认参数（优先级：CLI 显式参数 > 此处用户配置 > 各工具本机默认）",
@@ -1903,6 +2159,12 @@ def render_config_jsonc(cfg: dict[str, Any]) -> str:
         '  "agent_defaults": {',
         '    "grok": {',
         f'      "transport": {jd(ad["grok"]["transport"])}, // "cli"，null 表示沿用 default_transport',
+        *ro_transport_lines("grok"),
+        *(
+            [f'      "acp_auth": {jd(ad["grok"]["acp_auth"])},']
+            if ad["grok"]["acp_auth"] != "env"
+            else []
+        ),
         f'      "model": {jd(ad["grok"]["model"])},     // null 表示沿用 grok 本机默认模型',
         f'      "effort": {jd(ad["grok"]["effort"])},',
         f'      "max_turns": {jd(ad["grok"]["max_turns"])},',
@@ -1910,6 +2172,7 @@ def render_config_jsonc(cfg: dict[str, Any]) -> str:
         "    },",
         '    "claude": {',
         f'      "transport": {jd(ad["claude"]["transport"])},',
+        *ro_transport_lines("claude"),
         f'      "model": {jd(ad["claude"]["model"])},     // null 表示沿用 claude 本机默认模型',
         f'      "effort": {jd(ad["claude"]["effort"])},',
         f'      "max_budget_usd": {jd(ad["claude"]["max_budget_usd"])},',
@@ -1917,6 +2180,7 @@ def render_config_jsonc(cfg: dict[str, Any]) -> str:
         "    },",
         '    "codex": {',
         f'      "transport": {jd(ad["codex"]["transport"])},',
+        *ro_transport_lines("codex"),
         f'      "model": {jd(ad["codex"]["model"])},     // null 表示沿用 codex 本机默认模型',
         f'      "effort": {jd(ad["codex"]["effort"])},',
         f'      "env_allowlist": {jd(ad["codex"]["env_allowlist"])}',
@@ -2032,15 +2296,35 @@ def get_effective_priority(cfg: dict[str, Any], mode: str) -> list[str]:
     return ordered
 
 
-def resolve_agent_transport(cfg: dict[str, Any], agent: str, cli_transport: str | None) -> str:
+def resolve_agent_transport(
+    cfg: dict[str, Any], agent: str, cli_transport: str | None, mode: str
+) -> str:
     if cli_transport is not None:
         return cli_transport
     ag_def = (cfg.get("agent_defaults") or {}).get(agent) or {}
+    if mode == "ro" and ag_def.get("ro_transport") in SUPPORTED_TRANSPORTS:
+        return ag_def["ro_transport"]
     if ag_def.get("transport") in SUPPORTED_TRANSPORTS:
         return ag_def["transport"]
     if cfg.get("default_transport") in SUPPORTED_TRANSPORTS:
         return cfg["default_transport"]
     return "cli"
+
+
+def acp_opted_in(cfg: dict[str, Any], agent: str, cli_transport: str | None, mode: str) -> bool:
+    return cli_transport == "acp" or (
+        mode == "ro" and cfg["agent_defaults"][agent]["ro_transport"] == "acp"
+    )
+
+
+def effective_transports(cfg: dict[str, Any]) -> dict[str, dict[str, str]]:
+    return {
+        group: {
+            agent: resolve_agent_transport(cfg, agent, None, mode)
+            for agent in get_effective_priority(cfg, mode)
+        }
+        for group, mode in (("default", "edit"), ("ro", "ro"))
+    }
 
 
 def resolve_agent_params(
@@ -2083,6 +2367,7 @@ def cmd_config(args: argparse.Namespace) -> int:
                     "default": get_effective_priority(cfg, "edit"),
                     "ro": get_effective_priority(cfg, "ro"),
                 },
+                "effective_transport": effective_transports(cfg),
             }
         )
         return 0 if not cfg_state["error"] else 1
@@ -2222,6 +2507,16 @@ def cmd_config(args: argparse.Namespace) -> int:
                 if args.transport is not None:
                     had_mutations = True
                     ag_cfg["transport"] = None if args.transport == "default" else args.transport
+                if args.ro_transport is not None:
+                    had_mutations = True
+                    ag_cfg["ro_transport"] = (
+                        None if args.ro_transport == "default" else args.ro_transport
+                    )
+                if args.acp_auth is not None:
+                    if target_ag != "grok":
+                        raise ValueError("`--acp-auth` is only supported for Grok native ACP.")
+                    had_mutations = True
+                    ag_cfg["acp_auth"] = args.acp_auth
                 if args.env_allowlist is not None:
                     had_mutations = True
                     names = args.env_allowlist.strip()
@@ -2272,6 +2567,8 @@ def cmd_config(args: argparse.Namespace) -> int:
                 x is not None
                 for x in (
                     args.transport,
+                    args.ro_transport,
+                    args.acp_auth,
                     args.model,
                     args.effort,
                     args.max_turns,
@@ -2345,14 +2642,15 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             for name in cfg["agent_defaults"][agent]["env_allowlist"]
             if not os.environ.get(name)
         ]
-        acp_report[agent] = {"status": "disabled_by_policy", "hint": ACP_BLOCKED_MESSAGE}
+        acp_report[agent] = discover_acp(agent)
 
-    def available_before_policy_block(priority: list[str]) -> list[str]:
+    def available_before_policy_block(priority: list[str], mode: str) -> list[str]:
         available = []
         for agent_name in priority:
-            if resolve_agent_transport(cfg, agent_name, None) == "acp":
+            is_acp = resolve_agent_transport(cfg, agent_name, None, mode) == "acp"
+            if is_acp and not acp_opted_in(cfg, agent_name, None, mode):
                 break
-            entry = agents_report[agent_name]
+            entry = (acp_report if is_acp else agents_report)[agent_name]
             if entry["status"] == "available" and entry.get("executable") is not False:
                 available.append(agent_name)
         return available
@@ -2382,9 +2680,10 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 "default": eff_default,
                 "ro": eff_ro,
             },
+            "effective_transport": effective_transports(cfg),
             "available_order": {
-                "default": available_before_policy_block(eff_default),
-                "ro": available_before_policy_block(eff_ro),
+                "default": available_before_policy_block(eff_default, "edit"),
+                "ro": available_before_policy_block(eff_ro, "ro"),
             },
         },
         "agents": agents_report,
@@ -2400,10 +2699,6 @@ def cmd_run(args: argparse.Namespace) -> int:
     if blocked is not None:
         print_json(blocked)
         return 3
-    if args.transport == "acp":
-        print_json({"status": "blocked_transport", "error": ACP_BLOCKED_MESSAGE})
-        return 2
-
     cfg_state = load_user_config()
     if cfg_state["error"]:
         print_json({"status": "error", "error": cfg_state["error"]})
@@ -2411,6 +2706,13 @@ def cmd_run(args: argparse.Namespace) -> int:
     cfg = cfg_state["config"]
 
     mode = args.mode
+    explicit_acp = args.transport == "acp"
+    if explicit_acp and (mode != "ro" or args.worktree):
+        print_json({"status": "blocked_transport", "error": "ACP requires ro without --worktree."})
+        return 2
+    if explicit_acp and (option_error := acp_option_error(args)):
+        print_json({"status": "blocked_transport", "error": option_error})
+        return 2
     if not cwd.is_dir():
         print_json({"status": "error", "error": f"Working directory does not exist: {cwd}"})
         return 2
@@ -2433,6 +2735,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     binary = ""
     agent = ""
     transport = ""
+    attempted: list[dict[str, Any]] = []
 
     if args.agent == "auto":
         candidates = get_effective_priority(cfg, mode)
@@ -2444,15 +2747,17 @@ def cmd_run(args: argparse.Namespace) -> int:
                 }
             )
             return 2
-        attempted: list[dict[str, Any]] = []
         for cand in candidates:
-            cand_transport = resolve_agent_transport(cfg, cand, args.transport)
-            if cand_transport == "acp":
+            cand_transport = resolve_agent_transport(cfg, cand, args.transport, mode)
+            if cand_transport == "acp" and not acp_opted_in(cfg, cand, args.transport, mode):
                 print_json(
-                    {"status": "blocked_transport", "agent": cand, "error": ACP_BLOCKED_MESSAGE}
+                    {"status": "blocked_transport", "agent": cand, "error": ACP_EXPLICIT_MESSAGE}
                 )
                 return 2
-            cand_info = discover_binary(cand)
+            if explicit_acp and cand not in NATIVE_ACP_AGENTS:
+                attempted.append({"agent": cand, "transport": "acp", "status": "no_native_acp"})
+                continue
+            cand_info = discover_acp(cand) if cand_transport == "acp" else discover_binary(cand)
             ready = cand_info["status"] == "available" and bool(cand_info.get("path"))
             attempted.append(
                 {
@@ -2470,8 +2775,10 @@ def cmd_run(args: argparse.Namespace) -> int:
         if not agent:
             print_json(
                 {
-                    "status": "error",
-                    "error": "No enabled worker CLI is available for `--agent auto`.",
+                    "status": "blocked_transport" if explicit_acp else "error",
+                    "error": "No enabled ACP adapter is available."
+                    if explicit_acp
+                    else "No enabled worker is available on its configured transport.",
                     "mode": mode,
                     "effective_priority": candidates,
                     "attempted": attempted,
@@ -2492,18 +2799,18 @@ def cmd_run(args: argparse.Namespace) -> int:
                 }
             )
             return 2
-        transport = resolve_agent_transport(cfg, agent, args.transport)
-        if transport == "acp":
+        transport = resolve_agent_transport(cfg, agent, args.transport, mode)
+        if transport == "acp" and not acp_opted_in(cfg, agent, args.transport, mode):
             print_json(
-                {"status": "blocked_transport", "agent": agent, "error": ACP_BLOCKED_MESSAGE}
+                {"status": "blocked_transport", "agent": agent, "error": ACP_EXPLICIT_MESSAGE}
             )
             return 2
-        bin_info = discover_binary(agent)
-        if bin_info["status"] != "available" or not bin_info["path"]:
+        bin_info = discover_acp(agent) if transport == "acp" else discover_binary(agent)
+        if bin_info["status"] != "available" or not bin_info.get("path"):
             print_json(
                 {
-                    "status": "error",
-                    "error": f"Agent CLI '{agent}' unavailable",
+                    "status": "blocked_transport" if transport == "acp" else "error",
+                    "error": f"Agent {transport.upper()} '{agent}' unavailable",
                     "details": bin_info,
                 }
             )
@@ -2522,6 +2829,30 @@ def cmd_run(args: argparse.Namespace) -> int:
         return 2
 
     git_info = get_git_info(cwd)
+    if transport == "acp":
+        if mode != "ro" or args.worktree:
+            print_json(
+                {
+                    "status": "blocked_transport",
+                    "error": "ACP requires ro without --worktree.",
+                }
+            )
+            return 2
+        option_error = acp_option_error(args, eff_model, eff_effort, eff_max_turns, eff_max_budget)
+        workspace = Path(git_info.get("repo_root") or cwd)
+        if (
+            option_error
+            or _path_within(get_state_home(), workspace)
+            or _path_within(workspace, get_state_home())
+        ):
+            print_json(
+                {
+                    "status": "blocked_transport",
+                    "error": option_error or "ACP state directory must not overlap the project.",
+                }
+            )
+            return 2
+        binary = str(Path(binary).resolve())
     if args.worktree and not git_info.get("is_git_repo"):
         detail = f" ({git_info['git_error']})" if git_info.get("git_error") else ""
         print_json(
@@ -2670,6 +3001,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     recursion_state = get_recursion_state()
     depth = recursion_state["current_depth"]
     turn = 1
+    acp_auth = cfg["agent_defaults"]["grok"]["acp_auth"] if agent == "grok" else "env"
     pre_warnings: list[str] = []
     meta: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
@@ -2697,6 +3029,9 @@ def cmd_run(args: argparse.Namespace) -> int:
         "turns": [],
     }
     with task_lock(run_dir):
+        if transport == "acp":
+            meta["acp_policy"] = acp_client.ACP_POLICY
+            meta["acp_auth"] = acp_auth
         write_json_atomic(run_dir / "meta.json", meta)
 
         pre_tracked: list[str] = []
@@ -2732,46 +3067,53 @@ def cmd_run(args: argparse.Namespace) -> int:
 
         child_env = build_worker_env(cfg, agent, task_id, depth)
 
-        cmd, stdin_payload, flag_warnings = build_cli_invocation(
+        if transport == "acp":
+            try:
+                cmd, child_env = prepare_acp_launch(
+                    binary=binary,
+                    agent=agent,
+                    run_dir=run_dir,
+                    workspace=effective_repo_root or effective_cwd,
+                    env=child_env,
+                    resume=False,
+                )
+            except (OSError, ValueError) as exc:
+                print_json({"status": "blocked_transport", "error": str(exc)})
+                return 2
+            stdin_payload, flag_warnings = None, []
+        else:
+            cmd, stdin_payload, flag_warnings = build_cli_invocation(
+                agent=agent,
+                binary=binary,
+                mode=mode,
+                effective_cwd=effective_cwd,
+                wrapped_prompt_path=wrapped_prompt_path,
+                wrapped_prompt_text=wrapped_text,
+                last_message_path=last_message_path,
+                guardrail_rules=guardrail_rules,
+                session_id=None,
+                model=eff_model,
+                effort=eff_effort,
+                max_turns=eff_max_turns,
+                max_budget_usd=eff_max_budget,
+                allowed_tools=args.allowed_tools,
+            )
+        (rc, _, stderr_text, timed_out, duration_s), parsed, events_path = execute_worker_turn(
             agent=agent,
-            binary=binary,
-            mode=mode,
-            effective_cwd=effective_cwd,
-            wrapped_prompt_path=wrapped_prompt_path,
-            wrapped_prompt_text=wrapped_text,
-            last_message_path=last_message_path,
-            guardrail_rules=guardrail_rules,
+            transport=transport,
+            cmd=cmd,
+            cwd=effective_cwd,
+            env=child_env,
+            stdin_payload=stdin_payload,
+            prompt=wrapped_text,
             session_id=None,
-            model=eff_model,
-            effort=eff_effort,
-            max_turns=eff_max_turns,
-            max_budget_usd=eff_max_budget,
-            allowed_tools=args.allowed_tools,
+            acp_auth=acp_auth,
+            timeout_s=args.timeout,
+            last_message_path=last_message_path,
+            stdout_log_path=stdout_log_path,
+            stderr_log_path=stderr_log_path,
         )
-
-        try:
-            rc, stdout_text, stderr_text, timed_out, duration_s = execute_subprocess(
-                cmd=cmd,
-                cwd=effective_cwd,
-                env=child_env,
-                stdin_payload=stdin_payload,
-                timeout_s=args.timeout,
-            )
-        except OSError as exc:
-            rc, stdout_text, stderr_text, timed_out, duration_s = (
-                -1,
-                "",
-                f"Failed to execute worker CLI: {exc}",
-                False,
-                0.0,
-            )
-
-        stdout_log_path.write_text(stdout_text, encoding="utf-8", errors="replace")
-        stderr_log_path.write_text(stderr_text, encoding="utf-8", errors="replace")
-
-        session_id, final_message, usage_meta, reported_error, error_reason, parse_warnings = (
-            parse_worker_output(agent, stdout_text, last_message_path)
-        )
+        session_id, final_message, usage_meta, reported_error, error_reason, parse_warnings = parsed
 
         git_result: dict[str, Any] = {
             "changed_files": [],
@@ -2844,7 +3186,11 @@ def cmd_run(args: argparse.Namespace) -> int:
         else:
             status = "error"
 
-        summary_source = final_message if final_message else stderr_text
+        summary_source = (
+            final_message or error_reason or ""
+            if transport == "acp"
+            else final_message or stderr_text
+        )
         summary_pointer = last_message_path if final_message else stderr_log_path
         summary = truncate_summary(summary_source, summary_pointer)
 
@@ -2895,11 +3241,13 @@ def cmd_run(args: argparse.Namespace) -> int:
                 "result_json": str(run_dir / "result.json"),
                 "last_message": str(last_message_path) if has_last_msg else None,
                 "diff_patch": str(diff_patch_path) if git_result["has_patch"] else None,
-                "acp_events": None,
+                "acp_events": str(events_path) if events_path else None,
                 "stdout_log": str(stdout_log_path),
                 "stderr_log": str(stderr_log_path),
             },
         }
+        if attempted:
+            result["routing_attempts"] = attempted
         if not cfg_state["exists"]:
             result["config_hint"] = (
                 f"No user config at {cfg_state['path']}; used built-in default order {list(SUPPORTED_AGENTS)}. "
@@ -2908,7 +3256,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         if status != "ok":
             if error_reason:
                 result["error_reason"] = error_reason
-            if stderr_text.strip():
+            if transport == "cli" and stderr_text.strip():
                 result["stderr_tail"] = "\n".join(stderr_text.strip().splitlines()[-20:])
 
         write_json_atomic(run_dir / "result.json", result)
@@ -3024,11 +3372,43 @@ def cmd_resume(args: argparse.Namespace) -> int:
                     }
                 )
                 return 2
+            acp_auth = "env"
             if transport == "acp":
-                print_json(
-                    {"status": "blocked_transport", "agent": agent, "error": ACP_BLOCKED_MESSAGE}
-                )
-                return 2
+                blocked_reason = None
+                if meta.get("acp_policy") != acp_client.ACP_POLICY:
+                    blocked_reason = ACP_LEGACY_MESSAGE
+                elif (
+                    meta.get("mode") != "ro"
+                    or args.mode not in (None, "ro")
+                    or meta.get("worktree_path")
+                ):
+                    blocked_reason = "ACP cannot resume outside the original ro boundary."
+                elif args.session_id is not None:
+                    blocked_reason = "ACP resumes only the task's recorded session; no ID override."
+                else:
+                    blocked_reason = acp_option_error(args)
+                recorded_auth = meta.get("acp_auth", "env")
+                if not blocked_reason and recorded_auth not in ACP_AUTH_MODES:
+                    blocked_reason = "Invalid ACP authentication mode in the task record."
+                if not blocked_reason and recorded_auth == "local-login":
+                    if (
+                        agent != "grok"
+                        or cfg["agent_defaults"]["grok"]["acp_auth"] != "local-login"
+                    ):
+                        blocked_reason = (
+                            "Grok local login is no longer opted in; resume was stopped."
+                        )
+                    else:
+                        acp_auth = "local-login"
+                if blocked_reason:
+                    print_json(
+                        {
+                            "status": "blocked_transport",
+                            "agent": agent,
+                            "error": blocked_reason,
+                        }
+                    )
+                    return 2
             mode = args.mode or meta.get("mode")
             if mode not in SUPPORTED_MODES:
                 print_json(
@@ -3051,17 +3431,35 @@ def cmd_resume(args: argparse.Namespace) -> int:
                 )
                 return 2
 
-            bin_info = discover_binary(agent)
-            if bin_info["status"] != "available" or not bin_info["path"]:
+            if transport == "acp" and effective_cwd.resolve() != effective_cwd:
                 print_json(
                     {
-                        "status": "error",
-                        "error": f"Agent CLI '{agent}' unavailable",
+                        "status": "blocked_transport",
+                        "error": "The ACP working directory moved.",
+                    }
+                )
+                return 2
+            bin_info = discover_acp(agent) if transport == "acp" else discover_binary(agent)
+            if bin_info["status"] != "available" or not bin_info.get("path"):
+                print_json(
+                    {
+                        "status": "blocked_transport" if transport == "acp" else "error",
+                        "error": f"Agent {transport.upper()} '{agent}' unavailable",
                         "details": bin_info,
                     }
                 )
                 return 2
             binary = bin_info["path"]
+            if transport == "acp":
+                binary = str(Path(binary).resolve())
+                if binary != meta.get("binary"):
+                    print_json(
+                        {
+                            "status": "blocked_transport",
+                            "error": "The ACP adapter path changed; cannot resume this task.",
+                        }
+                    )
+                    return 2
 
             is_worktree = bool(meta.get("worktree_path"))
             effective_repo_root: Path | None = None
@@ -3108,6 +3506,13 @@ def cmd_resume(args: argparse.Namespace) -> int:
                     else meta.get("allowed_tools")
                 )
             )
+            if transport == "acp" and (
+                option_error := acp_option_error(
+                    args, eff_model, eff_effort, eff_max_turns, eff_max_budget, eff_allowed_tools
+                )
+            ):
+                print_json({"status": "blocked_transport", "error": option_error})
+                return 2
 
             turn = len(meta.get("turns") or []) + 1
             brief_saved = run_dir / f"brief-{turn}.md"
@@ -3126,43 +3531,52 @@ def cmd_resume(args: argparse.Namespace) -> int:
             depth = get_recursion_state()["current_depth"]
             child_env = build_worker_env(cfg, agent, args.task, depth)
 
-            cmd, stdin_payload, flag_warnings = build_cli_invocation(
+            if transport == "acp":
+                try:
+                    cmd, child_env = prepare_acp_launch(
+                        binary=binary,
+                        agent=agent,
+                        run_dir=run_dir,
+                        workspace=effective_repo_root or effective_cwd,
+                        env=child_env,
+                        resume=True,
+                    )
+                except (OSError, ValueError) as exc:
+                    print_json({"status": "blocked_transport", "error": str(exc)})
+                    return 2
+                stdin_payload, flag_warnings = None, []
+            else:
+                cmd, stdin_payload, flag_warnings = build_cli_invocation(
+                    agent=agent,
+                    binary=binary,
+                    mode=mode,
+                    effective_cwd=effective_cwd,
+                    wrapped_prompt_path=wrapped_prompt_path,
+                    wrapped_prompt_text=wrapped_text,
+                    last_message_path=last_message_path,
+                    guardrail_rules=guardrail_rules,
+                    session_id=session_id,
+                    model=eff_model,
+                    effort=eff_effort,
+                    max_turns=eff_max_turns,
+                    max_budget_usd=eff_max_budget,
+                    allowed_tools=eff_allowed_tools,
+                )
+            (rc, _, stderr_text, timed_out, duration_s), parsed, events_path = execute_worker_turn(
                 agent=agent,
-                binary=binary,
-                mode=mode,
-                effective_cwd=effective_cwd,
-                wrapped_prompt_path=wrapped_prompt_path,
-                wrapped_prompt_text=wrapped_text,
-                last_message_path=last_message_path,
-                guardrail_rules=guardrail_rules,
+                transport=transport,
+                cmd=cmd,
+                cwd=effective_cwd,
+                env=child_env,
+                stdin_payload=stdin_payload,
+                prompt=wrapped_text,
                 session_id=session_id,
-                model=eff_model,
-                effort=eff_effort,
-                max_turns=eff_max_turns,
-                max_budget_usd=eff_max_budget,
-                allowed_tools=eff_allowed_tools,
+                acp_auth=acp_auth,
+                timeout_s=args.timeout,
+                last_message_path=last_message_path,
+                stdout_log_path=stdout_log_path,
+                stderr_log_path=stderr_log_path,
             )
-
-            try:
-                rc, stdout_text, stderr_text, timed_out, duration_s = execute_subprocess(
-                    cmd=cmd,
-                    cwd=effective_cwd,
-                    env=child_env,
-                    stdin_payload=stdin_payload,
-                    timeout_s=args.timeout,
-                )
-            except OSError as exc:
-                rc, stdout_text, stderr_text, timed_out, duration_s = (
-                    -1,
-                    "",
-                    f"Failed to execute worker CLI: {exc}",
-                    False,
-                    0.0,
-                )
-
-            stdout_log_path.write_text(stdout_text, encoding="utf-8", errors="replace")
-            stderr_log_path.write_text(stderr_text, encoding="utf-8", errors="replace")
-
             (
                 new_session_id,
                 final_message,
@@ -3170,7 +3584,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
                 reported_error,
                 error_reason,
                 parse_warnings,
-            ) = parse_worker_output(agent, stdout_text, last_message_path)
+            ) = parsed
             effective_session_id = new_session_id or session_id
 
             git_result: dict[str, Any] = {
@@ -3264,7 +3678,11 @@ def cmd_resume(args: argparse.Namespace) -> int:
             )
             write_json_atomic(run_dir / "meta.json", meta)
 
-            summary_source = final_message if final_message else stderr_text
+            summary_source = (
+                final_message or error_reason or ""
+                if transport == "acp"
+                else final_message or stderr_text
+            )
             summary_pointer = last_message_path if final_message else stderr_log_path
             has_last_msg = last_message_path.is_file() and last_message_path.stat().st_size > 0
             result: dict[str, Any] = {
@@ -3296,7 +3714,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
                     "result_json": str(run_dir / "result.json"),
                     "last_message": str(last_message_path) if has_last_msg else None,
                     "diff_patch": str(diff_patch_path) if git_result["has_patch"] else None,
-                    "acp_events": None,
+                    "acp_events": str(events_path) if events_path else None,
                     "stdout_log": str(stdout_log_path),
                     "stderr_log": str(stderr_log_path),
                 },
@@ -3304,7 +3722,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
             if status != "ok":
                 if error_reason:
                     result["error_reason"] = error_reason
-                if stderr_text.strip():
+                if transport == "cli" and stderr_text.strip():
                     result["stderr_tail"] = "\n".join(stderr_text.strip().splitlines()[-20:])
 
             write_json_atomic(run_dir / "result.json", result)
@@ -3637,6 +4055,16 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("cli", "default"),
         help="Per-agent default transport ('default' clears).",
     )
+    p_cfg_set.add_argument(
+        "--ro-transport",
+        choices=("acp", "cli", "default"),
+        help="Per-agent read-only transport; ACP requires a supported native agent.",
+    )
+    p_cfg_set.add_argument(
+        "--acp-auth",
+        choices=ACP_AUTH_MODES,
+        help="Grok ACP auth source: inherited env (default) or read-only local login.",
+    )
     p_cfg_set.add_argument("--model", help="Per-agent default model (or 'none' to clear).")
     p_cfg_set.add_argument(
         "--env-allowlist",
@@ -3672,7 +4100,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--transport",
         default=None,
         choices=SUPPORTED_TRANSPORTS,
-        help="Execution transport override (ACP is disabled by policy).",
+        help="Execution transport override (ACP: explicit opt-in on macOS, read-only).",
     )
     p_run.add_argument(
         "--allow-disabled",

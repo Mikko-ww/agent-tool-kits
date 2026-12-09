@@ -1,4 +1,4 @@
-# CLI 适配器与本地配置
+# CLI / ACP 适配器与本地配置
 
 ## 进程环境：保留运行所需，不复制整份终端环境
 
@@ -38,13 +38,18 @@ python3 <RELAY> config set --agent-default <agent> --env-allowlist ""
 
 若探测显示无网络、沙箱受限或版本不适配，不要用扩大权限来绕过。使用满足当前授权的 CLI，或停止并说明限制。
 
-## 为什么暂不启用 ACP
+## ACP：显式启用的本机只读传输
 
-协议审批只能处理适配器发来的权限请求，不能限制适配器进程本身。金库版禁止 relay 启动或续聊 ACP 任务；保留 `scripts/acp_client.py` 中的协议辅助代码和读取历史日志的能力，包内不提供 ACP 进程启动器。既有 ACP 会话不可迁移到 CLI 续聊。
+- **运行范围**：本机 macOS、`sandbox-exec`、ACP v1 stdio、`ro`。暂不支持 Codex ACP、远程连接、`edit`、`auto` 权限及 `--worktree`。不接受 CLI 专用的模型、推理、轮数、预算或工具参数（包括当前 Agent 已配置的默认值）；不静默忽略预算或权限限制。
+- **适配器**：Grok 使用本机 `grok agent --no-leader stdio`，不复用常驻 leader。Claude 默认走 Anthropic 官方 `claude` CLI；只有显式指定 `--agent claude --transport acp` 才会尝试 PATH 上另装的第三方 `claude-agent-acp`，且会话须支持 `plan`。不自动安装或下载适配器。
+- **权限**：OS 策略限制文件写入到该任务独享的 Provider 状态目录、临时目录及 `/dev/null`；不允许写项目。relay 拒绝适配器发来的权限请求，不代为执行文件、终端或认证操作，也不注册 MCP Server。**这不是读取或网络隔离**：适配器仍可能读取其进程有权读的本机文件，并使用允许的网络。只对可信适配器与可信项目使用；宿主不允许创建沙箱时停止，不要裸跑。
+- **认证**：ACP 将 `HOME`、Provider 配置及临时目录指向任务专属位置，默认依赖环境白名单中的认证变量。Grok 可另外显式设置 `config set --agent-default grok --acp-auth local-login`：每轮仅通过临时链接读取标准路径 `~/.grok/auth.json`，不复制凭据，不允许适配器改写原文件。检测到传入的代理、端点或认证覆盖时，会在启动前拒绝，不回显变量值；需要自定义网关时使用 `--acp-auth env` 和该网关自己的凭据。这个选项不接管自定义 `GROK_HOME`；若登录失效，先通过官方 CLI 重新认证。
+- **路由**：全局默认仍是 CLI。单次用 `--transport acp`；长期用 `config set --agent-default grok --ro-transport acp`，仅影响 Grok 的 `ro`，不改变它的写入模式或 Claude 的官方 CLI。明确的 `--transport` 优先于配置；`--ro-transport default` 清除只读覆盖。普通自动路由只能在进程启动前跳过无法找到的 Agent/传输，按优先级选择下一 Agent 的配置（见 `routing_attempts`）；显式 `--transport acp --agent auto` 只选原生 ACP，不自动加载第三方适配器。启动后不换 Worker、不回退到 CLI。旧配置里的通用 `transport: acp` 不会作为授权。
+- **续聊**：按任务记录，用相同适配器路径、工作目录、传输和专属状态发送 `session/load`；只有适配器声明支持且恢复成功才提交追问。会话通过权限检查并进入首轮提示阶段后，即使该轮未完成，也会保留有效会话 ID 以便尝试恢复。撤销 `local-login` 后，依赖它的原任务暂停续聊。旧 ACP 任务、工作目录已迁移、或指定替代会话 ID 均不续聊，不另建会话。
+- **诊断**：`doctor --no-probe` 只检查沙箱命令与适配器是否可找到，不验证实际权限、协议或认证。用 `inspect --task <id> --events` 查看本轮协议事件摘要（不写权限参数和历史回放）；截断时仍保留权限拒绝计数和已收到的结束状态。错误 stderr 留在本地。任务状态可能含会话数据，仅存于本机；按需审阅并清理。
+- **Grok 协议兼容**：仅在原生 ACP 的 `session/prompt` 等待阶段，允许跳过一次实测出现的无关成功响应，记作 `grok_unrelated_prompt_result_ignored`。仍以原请求 ID 的回复为准，不重发提示、不延长超时，也不把 Grok 扩展通知当作完成；第二条无关响应仍报协议错误。
 
-- 新任务如需临时覆盖旧的 ACP 设置，必须**明确**指定 `run --transport cli`。
-- 持久调整可使用 `config set --default-transport cli`，或用 `config set --agent-default <agent> --transport default` 清除单个 Worker 的旧覆盖。
-- `inspect --events` 仍可查看历史 ACP 日志；新任务不再产生 ACP 日志。
+**回退到 0.1.0**：未启用新增选项的 CLI 配置可直接读取。若启用过 ACP，先用新版 relay 执行 `config set --agent-default grok --ro-transport default --acp-auth env`；其他 Agent 如果设过 `ro_transport`，也用新版逐个执行 `config set --agent-default <agent> --ro-transport default`。确认清除后再回退技能。不要用旧版续聊 ACP 任务。
 
 ## 补丁与清理
 
