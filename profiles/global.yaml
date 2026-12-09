@@ -29,6 +29,9 @@ assets:
   mk-decision-first-reporting:
     kind: skill
     description: 在关键里程碑、交付验收或方案评审时简洁汇报，及时提醒重大阻塞和有依据的实质风险
+  mk-agent-delegate:
+    kind: skill
+    description: 统一委派本机 Grok Build、Codex 和 Claude Code，支持续聊、审查变更与 Git worktree 并行隔离
   atkits:
     kind: cli
     description: 跨平台安装和管理 Agent 技能与插件
