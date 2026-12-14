@@ -681,7 +681,11 @@ class FakeCLILifecycle:
     def __init__(self, catalog_data: dict[str, object]) -> None:
         self.catalog_data = catalog_data
         self.package_downloads = 0
+        self.refresh_calls = 0
+        self.has_cached_catalog = True
         self.last_request: dict[str, object] | None = None
+        self.update_calls: list[tuple[str, str, str]] = []
+        self.update_errors: dict[tuple[str, str], Exception] = {}
         self.fail_network = False
         self.repaired_target: Path | None = None
         self.damaged = False
@@ -690,6 +694,13 @@ class FakeCLILifecycle:
     def check(self):
         if self.fail_network:
             raise GitHubNetworkError("network unavailable")
+        self.refresh_calls += 1
+        self.has_cached_catalog = True
+        return Catalog(self.catalog_data)
+
+    def cached_catalog(self):
+        if not self.has_cached_catalog:
+            return None
         return Catalog(self.catalog_data)
 
     def install(
@@ -762,7 +773,15 @@ class FakeCLILifecycle:
         return []
 
     def update(self, kind: str, name: str, *, scope: str):
-        return SimpleNamespace(version="1.1.0", path=Path(f"/tmp/{name}"), project_id=None)
+        self.update_calls.append((kind, name, scope))
+        error = self.update_errors.get((kind, name))
+        if error is not None:
+            raise error
+        try:
+            latest_version = Catalog(self.catalog_data).latest(kind, name).version
+        except RegistryError:
+            latest_version = "1.1.0"
+        return SimpleNamespace(version=latest_version, path=Path(f"/tmp/{name}"), project_id=None)
 
     def status(self):
         return [

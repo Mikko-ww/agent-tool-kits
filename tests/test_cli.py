@@ -113,12 +113,15 @@ def test_list_groups_matching_installs_and_keeps_path_details(
 
     summary = cli.invoke(app, ["list"], env=env)
     assert summary.exit_code == 0, summary.exception
-    assert _table_rows(summary.output) == [["skill", "foo", "1.1.0", "codex, claude", "ok"]]
+    assert fake_lifecycle.refresh_calls == 0
+    assert _table_rows(summary.output) == [
+        ["skill", "foo", "1.1.0", "1.1.0", "codex, claude", "ok"]
+    ]
 
     details = cli.invoke(app, ["list", "--details"], env=env)
     assert details.exit_code == 0, details.exception
     assert _table_rows(details.output) == [
-        ["skill", "foo", "1.1.0", str(record.path), record.consumers[0], "ok"]
+        ["skill", "foo", "1.1.0", "1.1.0", str(record.path), record.consumers[0], "ok"]
         for record in (codex, claude, project)
     ]
 
@@ -133,20 +136,21 @@ def test_list_keeps_distinct_versions_and_broken_targets_visible(
         StatusReport(replace(install_target, kind="plugin", consumers=("codex",)), True),
     ]
     monkeypatch.setattr(fake_lifecycle, "status", lambda: reports)
-    result = cli.invoke(app, ["list"], env={"COLUMNS": "120"})
+    result = cli.invoke(app, ["list"], env={"COLUMNS": "160", "NO_COLOR": "1"})
     assert result.exit_code == 0, result.exception
-    assert _table_rows(result.output) == [
-        ["skill", "foo", "1.1.0", "codex, cursor", "ok"],
-        ["skill", "foo", "1.1.0", "claude", "broken"],
-        ["skill", "foo", "1.0.0", "claude", "ok"],
-        ["plugin", "foo", "1.1.0", "codex", "ok"],
+    assert _table_rows(Text.from_ansi(result.output).plain) == [
+        ["skill", "foo", "1.1.0", "1.1.0", "codex, cursor", "ok"],
+        ["skill", "foo", "1.1.0", "1.1.0", "claude", "broken"],
+        ["skill", "foo", "1.0.0", "1.1.0 (可更新)", "claude", "ok"],
+        ["plugin", "foo", "1.1.0", "-", "codex", "ok"],
     ]
 
 
-def test_list_details_cannot_be_used_for_remote_catalog(cli):
+@pytest.mark.parametrize("flag", ["--details", "--outdated"])
+def test_list_local_flags_cannot_be_used_for_remote_catalog(cli, flag):
     result = cli.invoke(
         app,
-        ["list", "--remote", "--details"],
+        ["list", "--remote", flag],
         env={"COLUMNS": "120", "FORCE_COLOR": "1"},
         color=True,
     )
@@ -585,3 +589,195 @@ def test_documented_commands_exist_in_help_and_readme(cli):
     cache_result = cli.invoke(app, ["cache", "--help"])
     assert cache_result.exit_code == 0
     assert "prune" in cache_result.output
+
+
+def test_list_without_cache_prompts_refresh_and_refresh_fetches_remote(
+    cli, fake_lifecycle, install_target, monkeypatch
+):
+    fake_lifecycle.has_cached_catalog = False
+    reports = [StatusReport(replace(install_target, version="1.0.0"), True)]
+    monkeypatch.setattr(fake_lifecycle, "status", lambda: reports)
+    env = {"COLUMNS": "160", "NO_COLOR": "1"}
+
+    no_cache = cli.invoke(app, ["list"], env=env)
+    assert no_cache.exit_code == 0
+    assert fake_lifecycle.refresh_calls == 0
+    plain = Text.from_ansi(no_cache.output).plain
+    assert _table_rows(plain) == [["skill", "foo", "1.0.0", "-", "codex", "ok"]]
+    assert "本地尚无 catalog 缓存" in plain
+
+    outdated_no_cache = cli.invoke(app, ["list", "--outdated"], env=env)
+    assert outdated_no_cache.exit_code == 1
+    assert "本地尚无 catalog 缓存" in Text.from_ansi(outdated_no_cache.output).plain
+
+    refreshed = cli.invoke(app, ["list", "--refresh"], env=env)
+    assert refreshed.exit_code == 0
+    assert fake_lifecycle.refresh_calls == 1
+    assert _table_rows(Text.from_ansi(refreshed.output).plain) == [
+        ["skill", "foo", "1.0.0", "1.1.0 (可更新)", "codex", "ok"]
+    ]
+
+
+def test_list_outdated_filters_skills_and_plugins_and_shows_cli_hint(
+    cli, fake_lifecycle, install_target, monkeypatch
+):
+    version_entry = fake_lifecycle.catalog_data["skills"]["foo"]["versions"]["1.1.0"]
+    fake_lifecycle.catalog_data["plugins"] = {
+        "example-plugin": {"versions": {"2.0.0": version_entry}}
+    }
+    fake_lifecycle.catalog_data["cli"] = {"versions": {"9.9.9": version_entry}}
+    reports = [
+        StatusReport(replace(install_target, version="1.0.0", consumers=("codex",)), True),
+        StatusReport(install_target, True),
+        StatusReport(
+            replace(install_target, kind="plugin", name="example-plugin", version="1.5.0"),
+            True,
+        ),
+        StatusReport(
+            replace(install_target, name="dev-skill", version=None, strategy="editable"),
+            True,
+        ),
+    ]
+    monkeypatch.setattr(fake_lifecycle, "status", lambda: reports)
+    env = {"COLUMNS": "160", "NO_COLOR": "1"}
+
+    result = cli.invoke(app, ["list", "--outdated"], env=env)
+    assert result.exit_code == 0
+    plain = Text.from_ansi(result.output).plain
+    assert _table_rows(plain) == [
+        ["skill", "foo", "1.0.0", "1.1.0 (可更新)", "codex", "ok"],
+        ["plugin", "example-plugin", "1.5.0", "2.0.0 (可更新)", "codex", "ok"],
+    ]
+    assert "atkits self-update" in plain
+    assert "9.9.9" in plain
+
+    monkeypatch.setattr(fake_lifecycle, "status", lambda: [StatusReport(install_target, True)])
+    up_to_date = cli.invoke(app, ["list", "--outdated"], env=env)
+    assert up_to_date.exit_code == 0
+    assert "所有已安装的技能与插件均为最新版本" in up_to_date.output
+
+
+def test_check_summarizes_outdated_local_installs_and_cli_update(
+    cli, fake_lifecycle, install_target, project_install_target, monkeypatch
+):
+    version_entry = fake_lifecycle.catalog_data["skills"]["foo"]["versions"]["1.1.0"]
+    fake_lifecycle.catalog_data["cli"] = {"versions": {"9.9.9": version_entry}}
+    reports = [
+        StatusReport(replace(install_target, version="1.0.0", consumers=("codex", "claude")), True),
+        StatusReport(replace(project_install_target, version="1.0.0", consumers=("codex",)), True),
+    ]
+    monkeypatch.setattr(fake_lifecycle, "status", lambda: reports)
+    result = cli.invoke(app, ["check"], env={"COLUMNS": "160", "NO_COLOR": "1"})
+    assert result.exit_code == 0
+    assert fake_lifecycle.refresh_calls == 1
+    plain = Text.from_ansi(result.output).plain
+    assert "已刷新远端 catalog" in plain
+    assert _table_rows(plain) == [
+        ["skill", "foo", "1.0.0", "1.1.0", "global", "codex, claude"],
+        ["skill", "foo", "1.0.0", "1.1.0", "project", "codex"],
+    ]
+    assert "atkits update --all" in plain
+    assert "atkits self-update" in plain
+
+    monkeypatch.setattr(fake_lifecycle, "status", lambda: [StatusReport(install_target, True)])
+    all_fresh = cli.invoke(app, ["check"], env={"COLUMNS": "160", "NO_COLOR": "1"})
+    assert all_fresh.exit_code == 0
+    assert "所有已安装的技能与插件均为最新版本" in all_fresh.output
+
+    monkeypatch.setattr(fake_lifecycle, "status", list)
+    empty_local = cli.invoke(app, ["check"], env={"COLUMNS": "160", "NO_COLOR": "1"})
+    assert empty_local.exit_code == 0
+    assert "本机暂无已安装的技能或插件" in empty_local.output
+
+
+def test_update_refreshes_catalog_auto_detects_plugin_and_supports_all(
+    cli, fake_lifecycle, install_target, project_install_target, monkeypatch
+):
+    version_entry = fake_lifecycle.catalog_data["skills"]["foo"]["versions"]["1.1.0"]
+    fake_lifecycle.catalog_data["plugins"] = {
+        "example-plugin": {"versions": {"2.0.0": version_entry}}
+    }
+    reports = [
+        StatusReport(replace(install_target, version="1.0.0", consumers=("codex",)), True),
+        StatusReport(
+            replace(install_target, kind="plugin", name="example-plugin", version="1.5.0"),
+            True,
+        ),
+        StatusReport(
+            replace(install_target, name="dev-skill", version=None, strategy="editable"),
+            True,
+        ),
+        StatusReport(replace(project_install_target, version="1.0.0", consumers=("codex",)), True),
+    ]
+    monkeypatch.setattr(fake_lifecycle, "status", lambda: reports)
+    env = {"COLUMNS": "160", "NO_COLOR": "1"}
+
+    single_plugin = cli.invoke(app, ["update", "example-plugin"], env=env)
+    assert single_plugin.exit_code == 0, single_plugin.exception
+    assert fake_lifecycle.refresh_calls == 1
+    assert fake_lifecycle.update_calls == [("plugin", "example-plugin", "global")]
+    assert "plugin example-plugin 1.5.0 -> 2.0.0" in Text.from_ansi(single_plugin.output).plain
+
+    fake_lifecycle.update_calls.clear()
+    batch = cli.invoke(app, ["update", "--all"], env=env)
+    assert batch.exit_code == 0, batch.exception
+    assert fake_lifecycle.refresh_calls == 2
+    assert fake_lifecycle.update_calls == [
+        ("skill", "foo", "global"),
+        ("plugin", "example-plugin", "global"),
+    ]
+    batch_plain = Text.from_ansi(batch.output).plain
+    assert "skill foo 1.0.0 -> 1.1.0" in batch_plain
+    assert "plugin example-plugin 1.5.0 -> 2.0.0" in batch_plain
+    assert "项目级安装有新版本" in batch_plain
+
+
+def test_update_all_continues_on_single_conflict_and_validates_args(
+    cli, fake_lifecycle, install_target, monkeypatch
+):
+    from atkits.installers import InstallConflict
+
+    version_entry = fake_lifecycle.catalog_data["skills"]["foo"]["versions"]["1.1.0"]
+    fake_lifecycle.catalog_data["plugins"] = {
+        "example-plugin": {"versions": {"2.0.0": version_entry}}
+    }
+    reports = [
+        StatusReport(replace(install_target, version="1.0.0"), True),
+        StatusReport(
+            replace(install_target, kind="plugin", name="example-plugin", version="1.5.0"),
+            True,
+        ),
+    ]
+    monkeypatch.setattr(fake_lifecycle, "status", lambda: reports)
+    fake_lifecycle.update_errors[("skill", "foo")] = InstallConflict("local modification detected")
+
+    result = cli.invoke(app, ["update", "--all"], env={"COLUMNS": "160", "NO_COLOR": "1"})
+    assert result.exit_code == 1
+    assert fake_lifecycle.update_calls == [
+        ("skill", "foo", "global"),
+        ("plugin", "example-plugin", "global"),
+    ]
+    plain = Text.from_ansi(result.output).plain
+    assert "更新失败：skill foo" in plain
+    assert "已更新：plugin example-plugin 1.5.0 -> 2.0.0" in plain
+
+    assert cli.invoke(app, ["update"]).exit_code == 2
+    assert cli.invoke(app, ["update", "foo", "--all"]).exit_code == 2
+
+
+def test_update_reports_already_latest_and_disambiguates_same_name_kinds(
+    cli, fake_lifecycle, install_target, monkeypatch
+):
+    monkeypatch.setattr(fake_lifecycle, "status", lambda: [StatusReport(install_target, True)])
+    already = cli.invoke(app, ["update", "foo"], env={"COLUMNS": "160", "NO_COLOR": "1"})
+    assert already.exit_code == 0
+    assert "已是最新版本：skill foo (1.1.0)" in Text.from_ansi(already.output).plain
+
+    ambiguous_reports = [
+        StatusReport(install_target, True),
+        StatusReport(replace(install_target, kind="plugin"), True),
+    ]
+    monkeypatch.setattr(fake_lifecycle, "status", lambda: ambiguous_reports)
+    ambiguous = cli.invoke(app, ["update", "foo"], env={"COLUMNS": "160", "NO_COLOR": "1"})
+    assert ambiguous.exit_code == 2
+    assert "--kind" in Text.from_ansi(ambiguous.output).plain

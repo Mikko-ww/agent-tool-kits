@@ -58,9 +58,11 @@ atkits init --registry Mikko-ww/agent-tool-kits
 
 ```bash
 atkits list --remote          # 分组查看远端自有技能、插件、CLI、外部技能收藏和安装预设
-atkits list                   # 按资产汇总本机安装
-atkits list --details         # 查看每个安装路径的明细
-atkits check                  # 强制刷新 catalog
+atkits list                   # 按资产汇总本机安装与最新可用版本（默认读缓存 catalog）
+atkits list --refresh         # 先刷新远端 catalog，再对比本机安装版本
+atkits list --outdated        # 仅列出有可用更新的本机安装
+atkits list --details         # 查看每个安装路径的明细与最新版本
+atkits check                  # 强制刷新 catalog 并汇总本机可更新项
 atkits status                 # 检查本机安装健康状态
 
 atkits install <name>         # 在终端中打开平台多选菜单
@@ -70,7 +72,8 @@ atkits install <name> --scope global --method symlink
 atkits install <name> --preset daily-coding
 atkits install <path> --editable
 
-atkits update <name>          # 更新到最新稳定版
+atkits update <name>          # 刷新 catalog 并更新到最新稳定版（自动识别 skill/plugin）
+atkits update --all           # 刷新 catalog 并批量更新所有可更新的全局资产
 atkits uninstall <name> --platform codex
 atkits doctor                 # 检查本地状态
 atkits doctor --fix           # 修复受管损坏目标
@@ -81,7 +84,7 @@ atkits platforms              # 查看平台路径定义
 atkits --version
 ```
 
-`atkits list` 会把同一资产、同版本且健康状态相同的平台合并显示；版本或状态不同时，分行标明对应平台。用 `--details` 查看各安装路径。
+`atkits list` 默认读取本地缓存 `catalog.json` 显示「最新」列（有新版本时标注 `(可更新)`，并一并提示 CLI 自身新版本；加 `--refresh` 可先联网刷新 catalog，加 `--outdated` 仅筛选可更新项）。同一资产、同版本且健康状态相同的平台会合并显示；版本或状态不同时，分行标明对应平台。用 `--details` 查看各安装路径。
 
 平台菜单显示平台名称和 ID，默认不勾选。可键入名称或 ID 搜索，再用 ↑/↓ 移动、空格勾选、回车确认；按 Ctrl+C 取消。安装范围默认是 `global`。
 

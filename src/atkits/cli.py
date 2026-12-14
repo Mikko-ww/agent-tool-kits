@@ -21,7 +21,14 @@ from atkits.external import ExternalError, ExternalInstaller
 from atkits.github import GitHubError, GitHubNetworkError, GitHubReleaseClient
 from atkits.home import AtkitsHome
 from atkits.installers import InstallConflict, Installer
-from atkits.lifecycle import Lifecycle, LifecycleError, StatusReport
+from atkits.lifecycle import (
+    AssetUpdateInfo,
+    Lifecycle,
+    LifecycleError,
+    StatusReport,
+    collect_outdated_groups,
+    compare_record_version,
+)
 from atkits.migration import SkillNameMigration
 from atkits.models import Catalog, RegistryError
 from atkits.packages import PackageError, PackageStore
@@ -32,7 +39,7 @@ from atkits.platforms import (
     normalize_platform_ids,
 )
 from atkits.registry import RegistryClient
-from atkits.self_update import SelfUpdateError
+from atkits.self_update import SelfUpdateError, inspect_cli_update
 from atkits.self_update import self_update as run_self_update
 from atkits.state import StateStore
 
@@ -191,6 +198,18 @@ def _catalog_for_runtime(runtime: Runtime) -> Catalog:
         return runtime.lifecycle.check()
 
 
+def _local_catalog_for_runtime(runtime: Runtime, *, refresh: bool) -> Catalog | None:
+    if refresh:
+        return runtime.lifecycle.check()
+    cached_catalog = getattr(runtime.lifecycle, "cached_catalog", None)
+    if callable(cached_catalog):
+        return cached_catalog()
+    try:
+        return runtime.registry.cached()
+    except (AttributeError, RegistryError):
+        return None
+
+
 @app.command()
 def init(
     registry: Annotated[str, typer.Option(help="GitHub 仓库，例如 owner/repo")],
@@ -212,10 +231,18 @@ def init(
 def list_cmd(
     remote: Annotated[bool, typer.Option("--remote", help="列出远端资产")] = False,
     details: Annotated[bool, typer.Option("--details", help="按安装路径列出本机明细")] = False,
+    outdated: Annotated[
+        bool, typer.Option("--outdated", help="仅列出有可用更新的本机安装")
+    ] = False,
+    refresh: Annotated[
+        bool, typer.Option("--refresh", help="先刷新远端 catalog 再对比版本")
+    ] = False,
 ) -> None:
-    """汇总本机安装，也可查看路径明细或远端资产。"""
+    """汇总本机安装与可用更新，也可查看路径明细或远端资产。"""
     if remote and details:
         raise typer.BadParameter("--details 只适用于本机安装，不能与 --remote 同用")
+    if remote and outdated:
+        raise typer.BadParameter("--outdated 只适用于本机安装，不能与 --remote 同用")
 
     try:
         runtime = _build_runtime()
@@ -223,11 +250,36 @@ def list_cmd(
             catalog = runtime.lifecycle.check()
             _render_remote_catalog(catalog)
         else:
+            catalog = _local_catalog_for_runtime(runtime, refresh=refresh)
+            if outdated and catalog is None:
+                raise LifecycleError(
+                    "本地尚无 catalog 缓存，请先运行 atkits check 或加上 --refresh"
+                )
             reports = runtime.lifecycle.status()
-            if details:
-                _render_status(reports)
+            if outdated:
+                reports = [
+                    report
+                    for report in reports
+                    if compare_record_version(report.record, catalog).outdated
+                ]
+                if not reports:
+                    console.print("所有已安装的技能与插件均为最新版本。")
+                elif details:
+                    _render_local_details(reports, catalog)
+                else:
+                    _render_install_summary(reports, catalog)
+            elif details:
+                _render_local_details(reports, catalog)
             else:
-                _render_install_summary(reports)
+                _render_install_summary(reports, catalog)
+
+            if catalog is None:
+                console.print(
+                    "[dim]提示：本地尚无 catalog 缓存，"
+                    "运行 atkits check 或 atkits list --refresh 获取最新版本。[/dim]"
+                )
+            else:
+                _render_cli_update_hint(catalog)
     except GitHubNetworkError as exc:
         err.print(f"[red]网络错误：[/red]{exc}")
         raise typer.Exit(3) from exc
@@ -238,11 +290,12 @@ def list_cmd(
 
 @app.command()
 def check() -> None:
-    """刷新远端 catalog 并显示资产列表。"""
-    runtime = _build_runtime()
+    """刷新远端 catalog 并汇总本机可更新项。"""
     try:
+        runtime = _build_runtime()
         catalog = runtime.lifecycle.check()
-        _render_remote_catalog(catalog)
+        reports = runtime.lifecycle.status()
+        _render_check_report(reports, catalog)
     except GitHubNetworkError as exc:
         err.print(f"[red]网络错误：[/red]{exc}")
         raise typer.Exit(3) from exc
@@ -489,23 +542,121 @@ def uninstall(
     console.print(f"[green]已卸载：[/green]{kind} {name} @ {scope}")
 
 
+def _resolve_update_kind(
+    reports: list[StatusReport], name: str, scope: str, kind: str | None
+) -> str:
+    if kind is not None:
+        if kind not in {"skill", "plugin"}:
+            raise typer.BadParameter(f"不支持的资产类型：{kind!r}（可选：skill、plugin）")
+        return kind
+    matched_kinds = sorted(
+        {
+            report.record.kind
+            for report in reports
+            if report.record.name == name and getattr(report.record, "scope", "global") == scope
+        }
+    )
+    if len(matched_kinds) > 1:
+        raise typer.BadParameter(f"同时安装了同名 skill 与 plugin {name!r}，请通过 --kind 指定")
+    if len(matched_kinds) == 1:
+        return matched_kinds[0]
+    return "skill"
+
+
 @app.command()
 def update(
-    name: Annotated[str, typer.Argument(help="资产名")],
-    kind: Annotated[str, typer.Option(help="资产类型：skill/plugin")] = "skill",
+    name: Annotated[str | None, typer.Argument(help="资产名；使用 --all 时省略")] = None,
+    kind: Annotated[
+        str | None, typer.Option(help="资产类型：skill/plugin（默认按已安装记录自动识别）")
+    ] = None,
     scope: Annotated[str, typer.Option(help="global/project")] = "global",
+    all_assets: Annotated[
+        bool, typer.Option("--all", help="批量更新所有可更新的已安装资产")
+    ] = False,
 ) -> None:
-    """更新资产到最新稳定版本。"""
-    runtime = _build_runtime()
+    """刷新远端 catalog 并更新资产到最新稳定版本。"""
+    if all_assets and name is not None:
+        raise typer.BadParameter("不能同时指定资产名和 --all")
+    if not all_assets and name is None:
+        raise typer.BadParameter("请指定要更新的资产名，或使用 --all 更新全部可更新资产")
+    if kind is not None and kind not in {"skill", "plugin"}:
+        raise typer.BadParameter(f"不支持的资产类型：{kind!r}（可选：skill、plugin）")
+
     try:
-        result = runtime.lifecycle.update(kind, name, scope=scope)
+        runtime = _build_runtime()
+        catalog = runtime.lifecycle.check()
+        reports = runtime.lifecycle.status()
+        if all_assets:
+            if scope != "global":
+                raise LifecycleError(
+                    "project update requires project_root and is not supported yet"
+                )
+            records = [report.record for report in reports]
+            groups = collect_outdated_groups(records, catalog, scope="global", kind=kind)
+            project_groups = collect_outdated_groups(records, catalog, scope="project", kind=kind)
+            failures = 0
+            if not groups:
+                console.print("所有已安装的全局技能与插件均为最新版本。")
+            else:
+                for group in groups:
+                    try:
+                        result = runtime.lifecycle.update(group.kind, group.name, scope="global")
+                    except GitHubNetworkError:
+                        raise
+                    except (
+                        LifecycleError,
+                        InstallConflict,
+                        RegistryError,
+                        PackageError,
+                        GitHubError,
+                    ) as exc:
+                        failures += 1
+                        err.print(f"[red]更新失败：[/red]{group.kind} {group.name}：{exc}")
+                        continue
+                    prev = ", ".join(group.current_versions)
+                    console.print(
+                        f"[green]已更新：[/green]{group.kind} {group.name} {prev} -> {result.version}"
+                    )
+            if project_groups:
+                console.print(
+                    f"[yellow]提示：检测到 {len(project_groups)} 个项目级安装有新版本；"
+                    "项目级暂不支持自动 update，请在对应项目下重新执行 atkits install。[/yellow]"
+                )
+            _render_cli_update_hint(catalog)
+            if failures:
+                raise typer.Exit(1)
+            return
+
+        assert name is not None
+        resolved_kind = _resolve_update_kind(reports, name, scope, kind)
+        prev_versions = sorted(
+            {
+                report.record.version
+                for report in reports
+                if report.record.kind == resolved_kind
+                and report.record.name == name
+                and getattr(report.record, "scope", "global") == scope
+                and report.record.version
+            }
+        )
+        result = runtime.lifecycle.update(resolved_kind, name, scope=scope)
     except GitHubNetworkError as exc:
         err.print(f"[red]网络错误：[/red]{exc}")
         raise typer.Exit(3) from exc
     except (LifecycleError, InstallConflict, RegistryError, PackageError, GitHubError) as exc:
         err.print(f"[red]更新失败：[/red]{exc}")
         raise typer.Exit(1) from exc
-    console.print(f"[green]已更新：[/green]{kind} {name} -> {result.version}")
+
+    if prev_versions and prev_versions == [result.version]:
+        console.print(f"[dim]已是最新版本：[/dim]{resolved_kind} {name} ({result.version})")
+    elif prev_versions:
+        console.print(
+            f"[green]已更新：[/green]{resolved_kind} {name} "
+            f"{', '.join(prev_versions)} -> {result.version}"
+        )
+    else:
+        console.print(f"[green]已更新：[/green]{resolved_kind} {name} -> {result.version}")
+    _render_cli_update_hint(catalog)
 
 
 @app.command()
@@ -632,26 +783,110 @@ def _status_label(healthy: bool) -> str:
     return "[green]ok[/green]" if healthy else "[red]broken[/red]"
 
 
-def _render_install_summary(reports: list[StatusReport]) -> None:
-    groups: dict[tuple[str, str, str | None, bool], list[str]] = {}
+def _latest_label(info: AssetUpdateInfo) -> str:
+    if info.latest_version is None:
+        return "-"
+    if info.outdated:
+        return f"[yellow]{info.latest_version} (可更新)[/yellow]"
+    return info.latest_version
+
+
+def _render_cli_update_hint(catalog: Catalog | None) -> None:
+    cli_info = inspect_cli_update(catalog)
+    if cli_info is not None and cli_info.outdated:
+        console.print(
+            f"[yellow]提示：atkits CLI 有可用更新"
+            f"（{cli_info.current_version} -> {cli_info.latest_version}），"
+            f"运行 atkits self-update 升级。[/yellow]"
+        )
+
+
+def _render_check_report(reports: list[StatusReport], catalog: Catalog) -> None:
+    console.print("[green]已刷新远端 catalog。[/green]")
+    records = [report.record for report in reports]
+    if not records:
+        console.print("本机暂无已安装的技能或插件。")
+        _render_cli_update_hint(catalog)
+        return
+
+    outdated_groups = collect_outdated_groups(records, catalog)
+    if not outdated_groups:
+        console.print("所有已安装的技能与插件均为最新版本。")
+        _render_cli_update_hint(catalog)
+        return
+
+    table = Table(title=f"可更新的本机安装（{len(outdated_groups)}）")
+    table.add_column("类型")
+    table.add_column("名称")
+    table.add_column("当前版本")
+    table.add_column("最新版本")
+    table.add_column("范围")
+    table.add_column("平台", overflow="fold")
+    has_global = False
+    for group in outdated_groups:
+        if group.scope == "global":
+            has_global = True
+        table.add_row(
+            group.kind,
+            group.name,
+            ", ".join(group.current_versions),
+            f"[yellow]{group.latest_version}[/yellow]",
+            group.scope,
+            ", ".join(group.consumers),
+        )
+    console.print(table)
+    if has_global:
+        console.print("[dim]运行 atkits update <名称> 或 atkits update --all 更新全局安装。[/dim]")
+    _render_cli_update_hint(catalog)
+
+
+def _render_install_summary(reports: list[StatusReport], catalog: Catalog | None) -> None:
+    groups: dict[tuple[str, str, str | None, str, bool], list[str]] = {}
     for report in reports:
         record = report.record
-        group = (record.kind, record.name, record.version, report.healthy)
+        latest = _latest_label(compare_record_version(record, catalog))
+        group = (record.kind, record.name, record.version, latest, report.healthy)
         groups.setdefault(group, []).extend(record.consumers)
 
     table = Table(title="本机安装汇总")
     table.add_column("类型")
     table.add_column("名称")
     table.add_column("版本")
+    table.add_column("最新")
     table.add_column("平台", overflow="fold")
     table.add_column("状态")
-    for (kind, name, version, healthy), platforms in groups.items():
+    for (kind, name, version, latest, healthy), platforms in groups.items():
         table.add_row(
             kind,
             name,
             version or "-",
+            latest,
             ", ".join(normalize_platform_ids(platforms)),
             _status_label(healthy),
+        )
+    console.print(table)
+
+
+def _render_local_details(reports: list[StatusReport], catalog: Catalog | None) -> None:
+    table = Table(title="本机安装")
+    table.add_column("类型")
+    table.add_column("名称")
+    table.add_column("版本")
+    table.add_column("最新")
+    table.add_column("路径")
+    table.add_column("平台")
+    table.add_column("状态")
+    for report in reports:
+        record = report.record
+        latest = _latest_label(compare_record_version(record, catalog))
+        table.add_row(
+            record.kind,
+            record.name,
+            record.version or "-",
+            latest,
+            _short(record.path),
+            ",".join(record.consumers),
+            _status_label(report.healthy),
         )
     console.print(table)
 

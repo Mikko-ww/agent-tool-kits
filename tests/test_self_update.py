@@ -8,7 +8,7 @@ import pytest
 
 import atkits.self_update as self_update_module
 from atkits.models import AssetVersion, Catalog
-from atkits.self_update import SelfUpdateError, latest_cli_wheel, self_update
+from atkits.self_update import SelfUpdateError, inspect_cli_update, latest_cli_wheel, self_update
 
 # uv 在中文 Windows 上仍输出 UTF-8，这些字节用 GBK 解码会失败。
 UTF8_MESSAGE = "error: 拒绝访问 C:\\Users\\ELEX"
@@ -143,3 +143,28 @@ def test_self_update_reports_failure_when_output_is_missing(
             registry=fake_runtime.catalog,
             downloader=fake_runtime.download,
         )
+
+
+@pytest.mark.parametrize(
+    ("current", "expected_outdated"),
+    [
+        ("0.1.9", True),
+        ("0.2.0rc1", True),
+        ("0.2.0", False),
+        ("0.2.1", False),
+        ("0.3.0a1", False),
+    ],
+)
+def test_inspect_cli_update_compares_pep440_versions(
+    cli_catalog: Catalog, current: str, expected_outdated: bool
+):
+    info = inspect_cli_update(cli_catalog, current_version=current)
+    assert info is not None
+    assert info.current_version == current
+    assert info.latest_version == "0.2.0"
+    assert info.outdated is expected_outdated
+
+
+def test_inspect_cli_update_returns_none_without_cli_wheel():
+    assert inspect_cli_update(None) is None
+    assert inspect_cli_update(Catalog({"schema_version": 1})) is None
