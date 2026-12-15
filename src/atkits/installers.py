@@ -12,7 +12,7 @@ from pathlib import Path
 
 from atkits.home import AtkitsHome
 from atkits.models import InstallTarget
-from atkits.packages import sha256_tree
+from atkits.packages import PackageError, sha256_tree
 
 
 class InstallConflict(RuntimeError):
@@ -100,11 +100,21 @@ class Installer:
             expected = record.source_path if record.strategy == "editable" else record.package_path
             if expected is None or not target.is_symlink():
                 return False
-            return target.resolve() == expected.resolve()
-        if record.strategy == "copy":
-            if not target.is_dir():
+            try:
+                if not expected.is_dir() or not target.is_dir():
+                    return False
+                if target.resolve() != expected.resolve():
+                    return False
+                return any(expected.iterdir())
+            except OSError:
                 return False
-            return sha256_tree(target) == record.content_sha256
+        if record.strategy == "copy":
+            if target.is_symlink() or not target.is_dir():
+                return False
+            try:
+                return sha256_tree(target) == record.content_sha256
+            except PackageError:
+                return False
         return False
 
     def _install_symlink(self, record: InstallTarget, source: Path, replace_existing: bool) -> None:

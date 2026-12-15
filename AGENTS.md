@@ -106,6 +106,6 @@ unzip -p dist/atkits-*.whl atkits/platform_registry.json | python3 -m json.tool 
 ## 8. 已知设计取舍
 
 - 外部技能仅作为收藏，安装委托 `npx skills add`，不管理其版本。
-- 项目级更新尚未实现。
+- 项目级安装支持通过 `--project-root` 更新，或由 `--all` 自动更新可核实目录的项目级安装。
 - Windows symlink 权限不足时会失败，需显式 `--method copy`。
 - 插件本地 marketplace 通道尚未实现。

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
+import shutil
 import urllib.error
 import urllib.request
 import uuid
@@ -76,20 +78,28 @@ class GitHubReleaseClient:
         return data
 
     def download_asset(self, asset_id: int, destination: Path) -> None:
-        data = self._request_bytes(
+        request = self._build_request(
             f"/repos/{self.repo}/releases/assets/{asset_id}",
             accept="application/octet-stream",
         )
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        temporary = destination.with_name(
-            f".{destination.name}.tmp-{os.getpid()}-{uuid.uuid4().hex}"
-        )
         try:
-            temporary.write_bytes(data)
-            os.replace(temporary, destination)
-        finally:
-            if temporary.exists():
-                temporary.unlink()
+            with self.opener.open(request, timeout=self.timeout) as response:
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                temporary = destination.with_name(
+                    f".{destination.name}.tmp-{os.getpid()}-{uuid.uuid4().hex}"
+                )
+                try:
+                    with temporary.open("wb") as file_handle:
+                        shutil.copyfileobj(response, file_handle, length=64 * 1024)
+                    os.replace(temporary, destination)
+                finally:
+                    if temporary.exists():
+                        temporary.unlink()
+        except urllib.error.HTTPError as exc:
+            raise self._map_http_error(exc) from exc
+        except (urllib.error.URLError, TimeoutError, http.client.HTTPException) as exc:
+            reason = getattr(exc, "reason", exc)
+            raise GitHubNetworkError(f"GitHub request failed: {reason}") from exc
 
     def _request_json(self, path: str) -> object:
         data = self._request_bytes(path, accept="application/vnd.github+json")
@@ -98,7 +108,7 @@ class GitHubReleaseClient:
         except json.JSONDecodeError as exc:
             raise GitHubError("GitHub response is not valid JSON") from exc
 
-    def _request_bytes(self, path: str, *, accept: str) -> bytes:
+    def _build_request(self, path: str, *, accept: str) -> urllib.request.Request:
         request = urllib.request.Request(
             self.base_url + path,
             headers={
@@ -110,13 +120,18 @@ class GitHubReleaseClient:
         )
         if self.token is not None:
             request.add_header("Authorization", f"Bearer {self.token}")
+        return request
+
+    def _request_bytes(self, path: str, *, accept: str) -> bytes:
+        request = self._build_request(path, accept=accept)
         try:
             with self.opener.open(request, timeout=self.timeout) as response:
                 return response.read()
         except urllib.error.HTTPError as exc:
             raise self._map_http_error(exc) from exc
-        except urllib.error.URLError as exc:
-            raise GitHubNetworkError(f"GitHub request failed: {exc.reason}") from exc
+        except (urllib.error.URLError, TimeoutError, http.client.HTTPException) as exc:
+            reason = getattr(exc, "reason", exc)
+            raise GitHubNetworkError(f"GitHub request failed: {reason}") from exc
 
     def _map_http_error(self, exc: urllib.error.HTTPError) -> GitHubError:
         status = exc.code

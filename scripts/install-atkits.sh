@@ -14,46 +14,75 @@ fi
 
 REPO="${ATKITS_REGISTRY_REPO:-Mikko-ww/agent-tool-kits}"
 
+WHEEL=""
+trap 'rm -f "${WHEEL:-}"' EXIT
+
 WHEEL="$(python3 - "$TOKEN" "$REPO" <<'PY'
 import hashlib
 import json
 import re
+import shutil
 import sys
 import tempfile
 import urllib.error
 import urllib.request
 from pathlib import Path
+from urllib.parse import urlsplit
 
 token = sys.argv[1]
 repo = sys.argv[2]
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        request = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if request is None:
+            return None
+        if urlsplit(req.full_url).netloc != urlsplit(newurl).netloc:
+            for header_map in (request.headers, request.unredirected_hdrs):
+                header_map.pop("Authorization", None)
+        return request
+
+
+opener = urllib.request.build_opener(_SafeRedirectHandler)
 headers = {
     "Authorization": f"Bearer {token}",
     "Accept": "application/vnd.github+json",
     "X-GitHub-Api-Version": "2022-11-28",
     "User-Agent": "atkits-installer",
 }
-url = f"https://api.github.com/repos/{repo}/releases?per_page=100"
-request = urllib.request.Request(url, headers=headers)
-try:
-    with urllib.request.urlopen(request, timeout=30) as response:
-        releases = json.load(response)
-except urllib.error.HTTPError as exc:
-    raise SystemExit(f"无法读取 GitHub Releases：HTTP {exc.code}") from exc
 
 cli_releases = []
-for release in releases:
-    tag = release.get("tag_name", "")
-    if tag.startswith("cli-v"):
-        cli_releases.append((tag.removeprefix("cli-v"), release))
+page = 1
+while True:
+    url = f"https://api.github.com/repos/{repo}/releases?per_page=100&page={page}"
+    request = urllib.request.Request(url, headers=headers)
+    try:
+        with opener.open(request, timeout=30) as response:
+            releases = json.load(response)
+    except urllib.error.HTTPError as exc:
+        raise SystemExit(f"无法读取 GitHub Releases：HTTP {exc.code}") from exc
+    if not releases:
+        break
+    for release in releases:
+        if release.get("draft") or release.get("prerelease"):
+            continue
+        tag = release.get("tag_name", "")
+        if not tag.startswith("cli-v"):
+            continue
+        ver = tag.removeprefix("cli-v")
+        if re.fullmatch(r"\d+(?:\.\d+)*", ver):
+            cli_releases.append((ver, release))
+    if len(releases) < 100:
+        break
+    page += 1
+
 if not cli_releases:
-    raise SystemExit("没有找到 CLI Release")
+    raise SystemExit("没有找到稳定版 CLI Release")
 
 
-def version_key(value: str):
-    numbers = [int(part) for part in re.findall(r"\d+", value)[:3]]
-    while len(numbers) < 3:
-        numbers.append(0)
-    return tuple(numbers)
+def version_key(value: str) -> tuple[int, ...]:
+    return tuple(int(part) for part in value.split("."))
 
 
 version, release = max(cli_releases, key=lambda item: version_key(item[0]))
@@ -73,32 +102,43 @@ request = urllib.request.Request(
         "User-Agent": "atkits-installer",
     },
 )
-try:
-    with urllib.request.urlopen(request, timeout=60) as response:
-        data = response.read()
-except urllib.error.HTTPError as exc:
-    raise SystemExit(f"无法下载 CLI wheel：HTTP {exc.code}") from exc
-
 digest = wheel_asset.get("sha256") or wheel_asset.get("digest")
 if isinstance(digest, str) and digest.startswith("sha256:"):
     digest = digest.removeprefix("sha256:")
 if not isinstance(digest, str) or not digest:
     raise SystemExit("GitHub Release 资产缺少 sha256/digest，拒绝安装")
-actual_hash = hashlib.sha256(data).hexdigest()
+
+destination = None
+try:
+    with opener.open(request, timeout=60) as response:
+        with tempfile.NamedTemporaryFile(
+            prefix=f"atkits-{version}-", suffix=".whl", delete=False
+        ) as file_handle:
+            destination = Path(file_handle.name)
+            shutil.copyfileobj(response, file_handle, length=64 * 1024)
+except urllib.error.HTTPError as exc:
+    if destination is not None:
+        destination.unlink(missing_ok=True)
+    raise SystemExit(f"无法下载 CLI wheel：HTTP {exc.code}") from exc
+except Exception:
+    if destination is not None:
+        destination.unlink(missing_ok=True)
+    raise
+
+hasher = hashlib.sha256()
+with destination.open("rb") as file_handle:
+    for chunk in iter(lambda: file_handle.read(1024 * 1024), b""):
+        hasher.update(chunk)
+actual_hash = hasher.hexdigest()
 if actual_hash != digest:
+    destination.unlink(missing_ok=True)
     raise SystemExit(
         f"CLI wheel 校验失败：expected {digest}, got {actual_hash}"
     )
 
-with tempfile.NamedTemporaryFile(
-    prefix=f"atkits-{version}-", suffix=".whl", delete=False
-) as file_handle:
-    file_handle.write(data)
-    destination = Path(file_handle.name)
 print(destination)
 PY
 )"
 
 uv tool install --force "$WHEEL"
-rm -f "$WHEEL"
 atkits --version

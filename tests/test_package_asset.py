@@ -233,3 +233,35 @@ def test_build_catalog_prefers_cli_wheel_over_sdist():
     ]
     catalog = build_catalog(releases, {})
     assert catalog["cli"]["versions"]["0.2.0"]["asset_id"] == 2
+
+
+def test_build_catalog_handles_cli_pep440_prerelease_and_rejects_duplicate_precedence():
+    from scripts.update_catalog import CatalogBuildError
+
+    releases = [
+        {
+            "tag_name": "cli-v0.2.1",
+            "assets": [{"id": 1, "name": "atkits-0.2.1-py3-none-any.whl", "sha256": "0" * 64}],
+        },
+        {
+            "tag_name": "cli-v0.3.0rc1",
+            "assets": [{"id": 2, "name": "atkits-0.3.0rc1-py3-none-any.whl", "sha256": "1" * 64}],
+        },
+    ]
+    catalog = build_catalog(releases, {})
+    assert catalog["cli"]["latest"] == "0.2.1"
+    assert set(catalog["cli"]["versions"]) == {"0.2.1", "0.3.0rc1"}
+
+    with pytest.raises(CatalogBuildError, match="duplicate CLI version"):
+        build_catalog(
+            [
+                *releases,
+                {
+                    "tag_name": "cli-v0.2.1.0",
+                    "assets": [
+                        {"id": 3, "name": "atkits-0.2.1.0-py3-none-any.whl", "sha256": "2" * 64}
+                    ],
+                },
+            ],
+            {},
+        )

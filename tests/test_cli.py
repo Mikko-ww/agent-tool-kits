@@ -781,3 +781,171 @@ def test_update_reports_already_latest_and_disambiguates_same_name_kinds(
     ambiguous = cli.invoke(app, ["update", "foo"], env={"COLUMNS": "160", "NO_COLOR": "1"})
     assert ambiguous.exit_code == 2
     assert "--kind" in Text.from_ansi(ambiguous.output).plain
+
+
+def test_list_scope_and_external_flags(
+    cli, fake_lifecycle, install_target, project_install_target, platform_env, monkeypatch
+):
+    reports = [
+        StatusReport(install_target, True),
+        StatusReport(project_install_target, True),
+    ]
+    monkeypatch.setattr(fake_lifecycle, "status", lambda: reports)
+    env = {"COLUMNS": "200", "NO_COLOR": "1"}
+
+    project_only = cli.invoke(app, ["list", "--scope", "project", "--details"], env=env)
+    assert project_only.exit_code == 0
+    rows = _table_rows(Text.from_ansi(project_only.output).plain)
+    assert rows == [
+        ["skill", "foo", "1.1.0", "1.1.0", str(project_install_target.path), "codex", "ok"]
+    ]
+
+    assert cli.invoke(app, ["list", "--remote", "--external"]).exit_code == 2
+    assert cli.invoke(app, ["list", "--external", "--scope", "project"]).exit_code == 2
+
+    pdf_dir = platform_env.home / ".agents/skills/pdf"
+    pdf_dir.mkdir(parents=True)
+    (pdf_dir / "SKILL.md").write_text("---\nname: pdf\n---\n", encoding="utf-8")
+    ext = cli.invoke(app, ["list", "--external"], env=env)
+    assert ext.exit_code == 0
+    ext_rows = _table_rows(Text.from_ansi(ext.output).plain)
+    assert ext_rows == [["pdf", "openai/skills", "codex, cursor, opencode", "~/.agents/skills/pdf"]]
+
+
+def test_install_and_uninstall_auto_detect_plugin_and_support_interactive_all(
+    cli, fake_lifecycle, install_target, tmp_path, monkeypatch
+):
+    version_entry = fake_lifecycle.catalog_data["skills"]["foo"]["versions"]["1.1.0"]
+    fake_lifecycle.catalog_data["plugins"] = {
+        "example-plugin": {"versions": {"2.0.0": version_entry}}
+    }
+    env = {"COLUMNS": "160", "NO_COLOR": "1"}
+
+    installed = cli.invoke(
+        app,
+        ["install", "example-plugin", "--platform", "codex", "--no-input"],
+        env=env,
+    )
+    assert installed.exit_code == 0, installed.exception
+    assert fake_lifecycle.last_request["kind"] == "plugin"
+    plain_install = Text.from_ansi(installed.output).plain
+    assert "已安装：plugin example-plugin" in plain_install
+    assert "插件包已安装到目标目录" in plain_install
+
+    plugin_src = tmp_path / "my-plugin"
+    plugin_src.mkdir()
+    (plugin_src / "plugin.yaml").write_text("name: my-plugin\nversion: 0.1.0\n", encoding="utf-8")
+    editable_plugin = cli.invoke(
+        app,
+        ["install", str(plugin_src), "--editable", "--platform", "codex", "--no-input"],
+        env=env,
+    )
+    assert editable_plugin.exit_code == 0, editable_plugin.exception
+    assert fake_lifecycle.last_request["kind"] == "plugin"
+
+    plugin_record = replace(
+        install_target, kind="plugin", name="example-plugin", consumers=("codex", "cursor")
+    )
+    monkeypatch.setattr(fake_lifecycle, "status", lambda: [StatusReport(plugin_record, True)])
+
+    uninstalled_all = cli.invoke(app, ["uninstall", "example-plugin", "--all"], env=env)
+    assert uninstalled_all.exit_code == 0, uninstalled_all.exception
+    assert fake_lifecycle.last_request["kind"] == "plugin"
+    assert fake_lifecycle.last_request["platform_ids"] == ["codex", "cursor"]
+    assert "已卸载：plugin example-plugin" in Text.from_ansi(uninstalled_all.output).plain
+
+    monkeypatch.setattr(cli_module, "_has_interactive_terminal", lambda: True)
+    seen_choices: list[str] = []
+
+    def choose_uninstall(installed_platforms, registry):
+        seen_choices.extend(installed_platforms)
+        return ["cursor"]
+
+    monkeypatch.setattr(cli_module, "_prompt_uninstall_platforms", choose_uninstall)
+    interactive_uninstall = cli.invoke(app, ["uninstall", "example-plugin"], env=env)
+    assert interactive_uninstall.exit_code == 0, interactive_uninstall.exception
+    assert seen_choices == ["codex", "cursor"]
+    assert fake_lifecycle.last_request["platform_ids"] == ["cursor"]
+
+
+def test_install_menu_labels_detected_and_preselects_preferred_platforms(
+    home, fake_lifecycle, platform_env, monkeypatch
+):
+    home.save_config({"registry_repo": "owner/repo", "preferred_platforms": ["codex"]})
+    (platform_env.home / ".cursor").mkdir(exist_ok=True)
+    monkeypatch.setattr(
+        cli_module,
+        "_build_runtime",
+        lambda: SimpleNamespace(home=home, registry=SimpleNamespace(), lifecycle=fake_lifecycle),
+    )
+    monkeypatch.setattr(cli_module, "_has_interactive_terminal", lambda: True)
+
+    captured = {}
+
+    class FakeCheckbox:
+        def __init__(self, message, choices, **kwargs):
+            captured["choices"] = choices
+
+        def unsafe_ask(self):
+            return ["codex"]
+
+    monkeypatch.setattr(cli_module.questionary, "checkbox", FakeCheckbox)
+    result = CliRunner().invoke(app, ["install", "foo"])
+    assert result.exit_code == 0, result.exception
+    by_value = {choice.value: choice for choice in captured["choices"]}
+    assert by_value["codex"].checked is True
+    assert by_value["cursor"].checked is False
+    assert "[已检测]" in by_value["cursor"].title
+
+
+def test_update_project_scope_and_doctor_environment_handling(
+    cli, home, fake_lifecycle, install_target, tmp_path, monkeypatch
+):
+    from atkits.platforms import project_id
+
+    proj = tmp_path / "my-proj"
+    proj.mkdir()
+    proj_record = replace(
+        install_target,
+        scope="project",
+        project_id=project_id(proj),
+        project_root=proj,
+        version="1.0.0",
+        path=proj / ".agents/skills/foo",
+    )
+    monkeypatch.setattr(fake_lifecycle, "status", lambda: [StatusReport(proj_record, True)])
+    env = {"COLUMNS": "160", "NO_COLOR": "1"}
+
+    single = cli.invoke(app, ["update", "foo", "--project-root", str(proj)], env=env)
+    assert single.exit_code == 0, single.exception
+    assert fake_lifecycle.update_calls == [("skill", "foo", "project", proj)]
+
+    fake_lifecycle.update_calls.clear()
+    batch = cli.invoke(app, ["update", "--all"], env=env)
+    assert batch.exit_code == 0, batch.exception
+    assert fake_lifecycle.update_calls == [("skill", "foo", "project", proj.resolve())]
+
+    assert (
+        cli.invoke(
+            app, ["update", "foo", "--scope", "global", "--project-root", str(proj)]
+        ).exit_code
+        == 2
+    )
+
+    home.save_config({"registry_repo": "owner/repo"})
+    monkeypatch.setattr(
+        cli_module,
+        "_build_runtime",
+        lambda: SimpleNamespace(home=home, registry=SimpleNamespace(), lifecycle=fake_lifecycle),
+    )
+    doc = cli.invoke(app, ["doctor"], env=env)
+    assert doc.exit_code == 0
+    assert "环境检查" in Text.from_ansi(doc.output).plain
+
+    fake_lifecycle.fail_network = True
+    monkeypatch.setattr(
+        fake_lifecycle,
+        "doctor",
+        lambda fix=False: (_ for _ in ()).throw(cli_module.GitHubNetworkError("offline")),
+    )
+    assert cli.invoke(app, ["doctor", "--fix"]).exit_code == 3

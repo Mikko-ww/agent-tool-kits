@@ -741,12 +741,14 @@ class FakeCLILifecycle:
         scope: str,
         platform_ids: list[str],
         project_root: Path | None = None,
+        kind: str = "skill",
     ):
         self.last_request = {
             "source_path": source_path,
             "scope": scope,
             "platform_ids": platform_ids,
             "project_root": project_root,
+            "kind": kind,
         }
         return SimpleNamespace(
             version=None,
@@ -772,8 +774,11 @@ class FakeCLILifecycle:
         }
         return []
 
-    def update(self, kind: str, name: str, *, scope: str):
-        self.update_calls.append((kind, name, scope))
+    def update(self, kind: str, name: str, *, scope: str, project_root: Path | None = None):
+        if project_root is None:
+            self.update_calls.append((kind, name, scope))
+        else:
+            self.update_calls.append((kind, name, scope, project_root))
         error = self.update_errors.get((kind, name))
         if error is not None:
             raise error

@@ -32,8 +32,6 @@
 
 ## 4. 后续方向
 
-- 项目级 update。
 - 插件 marketplace 通道。
-- 更完整的 doctor 检查。
 - 外部技能卸载与更新。
 - Windows 实机验证。

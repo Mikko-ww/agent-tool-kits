@@ -209,3 +209,158 @@ def test_update_rejects_editable_and_ahead_prerelease(lifecycle, source_repo, tm
     )
     with pytest.raises(LifecycleError, match="高于最新稳定版"):
         lifecycle.update("skill", "foo", scope="global")
+
+
+def test_shared_target_same_version_install_merges_consumers_and_preserves_on_uninstall(lifecycle):
+    lifecycle.install(
+        "skill", "foo", "1.1.0", platform_ids=["codex"], scope="global", method="symlink"
+    )
+    merged = lifecycle.install(
+        "skill", "foo", "1.1.0", platform_ids=["cursor"], scope="global", method="symlink"
+    )
+    agents_record = next(t for t in merged.targets if t.target_id == "agents")
+    assert agents_record.consumers == ("codex", "cursor")
+
+    lifecycle.uninstall("skill", "foo", scope="global", platform_ids=["cursor"])
+    remaining = lifecycle.state.get_target("skill", "foo", "global", None, "agents")
+    assert remaining is not None
+    assert remaining.consumers == ("codex",)
+    assert remaining.path.is_symlink()
+
+
+def test_shared_target_same_version_strategy_switch_protects_other_consumers_and_local_edits(
+    lifecycle,
+):
+    lifecycle.install(
+        "skill", "foo", "1.1.0", platform_ids=["codex"], scope="global", method="copy"
+    )
+    with pytest.raises(InstallConflict, match="strategy mismatch"):
+        lifecycle.install(
+            "skill", "foo", "1.1.0", platform_ids=["cursor"], scope="global", method="symlink"
+        )
+
+    switched = lifecycle.install(
+        "skill", "foo", "1.1.0", platform_ids=["codex"], scope="global", method="symlink"
+    )
+    assert switched.targets[0].strategy == "symlink"
+    assert switched.targets[0].path.is_symlink()
+
+    lifecycle.install(
+        "skill", "foo", "1.1.0", platform_ids=["codex"], scope="global", method="copy"
+    )
+    (switched.path / "user-edit.txt").write_text("keep", encoding="utf-8")
+    with pytest.raises(InstallConflict, match="local modification"):
+        lifecycle.install(
+            "skill", "foo", "1.1.0", platform_ids=["codex"], scope="global", method="symlink"
+        )
+
+
+def test_editable_shared_target_merges_consumers(lifecycle, source_repo):
+    lifecycle.install_editable(
+        source_repo.skill_path,
+        scope="global",
+        platform_ids=["codex"],
+    )
+    merged = lifecycle.install_editable(
+        source_repo.skill_path,
+        scope="global",
+        platform_ids=["cursor"],
+    )
+    agents_record = next(t for t in merged.targets if t.target_id == "agents")
+    assert agents_record.consumers == ("codex", "cursor")
+
+
+def test_doctor_fix_restores_missing_package_and_dangling_symlink_without_overwriting_edits(
+    lifecycle, tmp_path
+):
+    import shutil
+
+    installed = lifecycle.install(
+        "skill", "foo", "1.1.0", platform_ids=["codex"], scope="global", method="symlink"
+    )
+    target = installed.targets[0].path
+    pkg = installed.targets[0].package_path
+    assert pkg is not None
+    shutil.rmtree(pkg)
+    assert lifecycle.doctor(fix=False)[0].healthy is False
+
+    # FakePackageStore returns cached path without extracting; simulate real extraction on ensure.
+    original_ensure = lifecycle.package_store.ensure
+
+    def restoring_ensure(asset):
+        path = original_ensure(asset)
+        if not path.exists():
+            created = _make_skill_package(path.parent, asset.name, asset.version)
+            if created != path:
+                created.rename(path)
+        return path
+
+    lifecycle.package_store.ensure = restoring_ensure
+    repaired = lifecycle.doctor(fix=True)
+    assert repaired[0].healthy is True
+    assert target.is_symlink() and (target / "SKILL.md").is_file()
+
+    # Dangling symlink pointing to an unrelated missing target is also repaired cleanly.
+    target.unlink()
+    target.symlink_to(tmp_path / "missing-target")
+    assert lifecycle.doctor(fix=False)[0].healthy is False
+    repaired_link = lifecycle.doctor(fix=True)
+    assert repaired_link[0].healthy is True
+    assert target.resolve() == pkg.resolve()
+
+    # Copy target with local edits must never be overwritten by doctor --fix.
+    lifecycle.uninstall("skill", "foo", scope="global", platform_ids=["codex"])
+    copied = lifecycle.install(
+        "skill", "foo", "1.1.0", platform_ids=["codex"], scope="global", method="copy"
+    )
+    (copied.path / "local.txt").write_text("custom", encoding="utf-8")
+    after_copy_fix = lifecycle.doctor(fix=True)
+    assert after_copy_fix[0].healthy is False
+    assert (copied.path / "local.txt").read_text(encoding="utf-8") == "custom"
+
+    # Missing copy target is restored when package is intact.
+    shutil.rmtree(copied.path)
+    restored = lifecycle.doctor(fix=True)
+    assert restored[0].healthy is True
+    assert (copied.path / "SKILL.md").is_file()
+
+
+def test_project_update_uses_recorded_or_explicit_project_root(
+    lifecycle, project_root, other_project_root
+):
+    first = lifecycle.install(
+        "skill",
+        "foo",
+        "1.0.0",
+        platform_ids=["codex"],
+        scope="project",
+        project_root=project_root,
+        method="symlink",
+    )
+    assert first.targets[0].project_root == project_root.resolve()
+
+    updated_first = lifecycle.update("skill", "foo", scope="project")
+    assert updated_first.version == "1.1.0"
+
+    lifecycle.install(
+        "skill",
+        "foo",
+        "1.0.0",
+        platform_ids=["codex"],
+        scope="project",
+        project_root=other_project_root,
+        method="symlink",
+    )
+    with pytest.raises(LifecycleError, match="--project-root"):
+        lifecycle.update("skill", "foo", scope="project")
+
+    updated_second = lifecycle.update(
+        "skill", "foo", scope="project", project_root=other_project_root
+    )
+    assert updated_second.version == "1.1.0"
+    assert (
+        updated_second.project_id
+        == lifecycle.state.get_target(
+            "skill", "foo", "project", updated_second.project_id, "agents"
+        ).project_id
+    )

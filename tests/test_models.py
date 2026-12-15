@@ -252,3 +252,32 @@ def test_catalog_parses_direct_cli_section():
     )
     assert catalog.names("cli") == ["atkits"]
     assert catalog.latest("cli", "atkits").version == "0.2.0"
+
+
+def test_catalog_parses_cli_pep440_prerelease_and_selects_stable_latest():
+    catalog = Catalog(
+        {
+            "schema_version": 1,
+            "cli": {
+                "versions": {
+                    "0.2.0": {
+                        "asset_id": 1,
+                        "archive": "atkits-0.2.0-py3-none-any.whl",
+                        "sha256": "0" * 64,
+                    },
+                    "0.3.0rc1": {
+                        "asset_id": 2,
+                        "archive": "atkits-0.3.0rc1-py3-none-any.whl",
+                        "sha256": "1" * 64,
+                    },
+                    "0.3.0.dev1": {
+                        "asset_id": 3,
+                        "archive": "atkits-0.3.0.dev1-py3-none-any.whl",
+                        "sha256": "2" * 64,
+                    },
+                }
+            },
+        }
+    )
+    assert catalog.latest("cli", "atkits").version == "0.2.0"
+    assert catalog.require_version("cli", "atkits", "0.3.0rc1").is_prerelease is True

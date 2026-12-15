@@ -23,6 +23,14 @@ class ExternalHealth:
     path: Path | None
 
 
+@dataclass(frozen=True)
+class ExternalInstalledItem:
+    name: str
+    source: str
+    platforms: tuple[str, ...]
+    paths: tuple[Path, ...]
+
+
 CommandRunner = Callable[[str, str, list[str]], None]
 
 
@@ -80,6 +88,33 @@ class ExternalInstaller:
             if path.is_dir() and (path / "SKILL.md").is_file():
                 return ExternalHealth(installed=True, path=path)
         return ExternalHealth(installed=False, path=candidates[0] if candidates else None)
+
+    def list_installed(self) -> list[ExternalInstalledItem]:
+        targets = resolve_targets(
+            "global", sorted(load_registry()), Path.cwd(), self.os_name, self.env
+        )
+        items: list[ExternalInstalledItem] = []
+        for name, entry in sorted(self.external_skills.items()):
+            source = str(entry.get("source") or "") if isinstance(entry, Mapping) else ""
+            found_paths: list[Path] = []
+            found_platforms: list[str] = []
+            for target in targets:
+                candidate = target.path / name
+                if candidate.is_symlink() and not candidate.exists():
+                    continue
+                if candidate.is_dir() and (candidate / "SKILL.md").is_file():
+                    found_paths.append(candidate)
+                    found_platforms.extend(target.consumers)
+            if found_paths:
+                items.append(
+                    ExternalInstalledItem(
+                        name=name,
+                        source=source,
+                        platforms=tuple(normalize_platform_ids(found_platforms)),
+                        paths=tuple(found_paths),
+                    )
+                )
+        return items
 
     def _candidate_paths(self, name: str, platform_ids: list[str] | None) -> list[Path]:
         selected = platform_ids or sorted(load_registry())

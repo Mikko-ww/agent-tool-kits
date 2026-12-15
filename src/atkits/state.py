@@ -129,7 +129,7 @@ def _state_key(kind: str, name: str, scope: str, project_id: str | None, target_
 
 
 def _encode_target(record: InstallTarget) -> dict[str, object]:
-    return {
+    payload: dict[str, object] = {
         "kind": record.kind,
         "name": record.name,
         "scope": record.scope,
@@ -144,6 +144,9 @@ def _encode_target(record: InstallTarget) -> dict[str, object]:
         "artifact_sha256": record.artifact_sha256,
         "content_sha256": record.content_sha256,
     }
+    if record.project_root is not None:
+        payload["project_root"] = str(record.project_root)
+    return payload
 
 
 def _decode_target(raw: object) -> InstallTarget:
@@ -164,6 +167,7 @@ def _decode_target(raw: object) -> InstallTarget:
             source_path=None if raw.get("source_path") is None else Path(raw["source_path"]),
             artifact_sha256=raw.get("artifact_sha256"),
             content_sha256=raw.get("content_sha256"),
+            project_root=None if raw.get("project_root") is None else Path(raw["project_root"]),
         )
     except KeyError as exc:
         raise StateError(f"install target is missing {exc.args[0]}") from exc

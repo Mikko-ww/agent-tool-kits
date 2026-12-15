@@ -76,3 +76,17 @@ def test_external_installer_translates_claude_to_upstream_id():
     )
     agents = [command[i + 1] for i, arg in enumerate(command) if arg == "--agent"]
     assert agents == ["codex", "claude-code"]
+
+
+def test_external_list_installed_scans_all_global_paths(external_installer, platform_env):
+    external_installer.install("pdf", platform_ids=["codex"])
+    opencode_dir = platform_env.xdg_config / "opencode/skills/pdf"
+    opencode_dir.mkdir(parents=True)
+    (opencode_dir / "SKILL.md").write_text("---\nname: pdf\n---\n", encoding="utf-8")
+
+    items = external_installer.list_installed()
+    assert len(items) == 1
+    assert items[0].name == "pdf"
+    assert items[0].source == "openai/skills"
+    assert set(items[0].platforms) >= {"codex", "opencode"}
+    assert opencode_dir in items[0].paths

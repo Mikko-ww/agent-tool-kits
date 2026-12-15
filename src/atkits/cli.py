@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated
@@ -17,7 +17,7 @@ from rich.table import Table
 from rich.text import Text
 
 from atkits import __version__
-from atkits.external import ExternalError, ExternalInstaller
+from atkits.external import ExternalError, ExternalInstalledItem, ExternalInstaller
 from atkits.github import GitHubError, GitHubNetworkError, GitHubReleaseClient
 from atkits.home import AtkitsHome
 from atkits.installers import InstallConflict, Installer
@@ -35,10 +35,12 @@ from atkits.packages import PackageError, PackageStore
 from atkits.platforms import (
     PlatformDefinition,
     PlatformError,
+    detect_platforms,
     load_registry,
     normalize_platform_ids,
+    project_id,
 )
-from atkits.registry import RegistryClient
+from atkits.registry import RegistryClient, read_cached_catalog
 from atkits.self_update import SelfUpdateError, inspect_cli_update
 from atkits.self_update import self_update as run_self_update
 from atkits.state import StateStore
@@ -132,9 +134,21 @@ def _has_interactive_terminal() -> bool:
     return sys.stdin.isatty() and sys.stdout.isatty() and os.environ.get("TERM") != "dumb"
 
 
-def _prompt_platforms(registry: Mapping[str, PlatformDefinition]) -> list[str]:
+def _prompt_platforms(
+    registry: Mapping[str, PlatformDefinition],
+    *,
+    preselected: Collection[str] = (),
+    detected: Collection[str] = (),
+) -> list[str]:
+    preselected_set = set(preselected)
+    detected_set = set(detected)
     choices = [
-        questionary.Choice(f"{definition.display_name} ({platform_id})", value=platform_id)
+        questionary.Choice(
+            f"{definition.display_name} ({platform_id})"
+            + (" [已检测]" if platform_id in detected_set else ""),
+            value=platform_id,
+            checked=platform_id in preselected_set,
+        )
         for platform_id, definition in registry.items()
     ]
     try:
@@ -149,6 +163,32 @@ def _prompt_platforms(registry: Mapping[str, PlatformDefinition]) -> list[str]:
         ).unsafe_ask()
     except (KeyboardInterrupt, EOFError):
         typer.echo("已取消安装。", err=True)
+        raise typer.Exit(130) from None
+
+
+def _prompt_uninstall_platforms(
+    installed_platforms: list[str],
+    registry: Mapping[str, PlatformDefinition],
+) -> list[str]:
+    choices = []
+    for platform_id in installed_platforms:
+        definition = registry.get(platform_id)
+        label = (
+            f"{definition.display_name} ({platform_id})" if definition is not None else platform_id
+        )
+        choices.append(questionary.Choice(label, value=platform_id))
+    try:
+        return questionary.checkbox(
+            "选择要卸载的平台（至少一项）",
+            choices=choices,
+            instruction="键入名称或 ID 搜索 · ↑/↓ 移动 · 空格勾选 · 回车确认 · Ctrl+C 取消",
+            validate=lambda values: bool(values) or "请至少选择一个平台",
+            use_jk_keys=False,
+            use_emacs_keys=False,
+            use_search_filter=True,
+        ).unsafe_ask()
+    except (KeyboardInterrupt, EOFError):
+        typer.echo("已取消卸载。", err=True)
         raise typer.Exit(130) from None
 
 
@@ -169,7 +209,11 @@ def _prompt_install_method() -> str:
 
 
 def _select_install_platforms(
-    platform_ids: list[str] | None, *, no_input: bool, all_platforms: bool
+    platform_ids: list[str] | None,
+    *,
+    no_input: bool,
+    all_platforms: bool,
+    home: object = None,
 ) -> list[str]:
     registry = load_registry()
     if all_platforms:
@@ -180,7 +224,30 @@ def _select_install_platforms(
             raise typer.Exit(2)
         if not registry:
             raise PlatformError("平台注册表没有可选平台")
-        platform_ids = _prompt_platforms(registry)
+        preselected: list[str] = []
+        if callable(getattr(home, "load_config", None)):
+            try:
+                preferred = home.load_config().get("preferred_platforms")
+            except (OSError, TypeError, ValueError):
+                preferred = None
+            if isinstance(preferred, list):
+                preselected = [
+                    item
+                    for item in normalize_platform_ids(str(p) for p in preferred)
+                    if item in registry
+                ]
+        detected: set[str] = set()
+        if isinstance(home, AtkitsHome):
+            try:
+                detected = detect_platforms(_current_os_name(), os.environ, Path.home()) & set(
+                    registry
+                )
+            except PlatformError:
+                detected = set()
+        if preselected or detected:
+            platform_ids = _prompt_platforms(registry, preselected=preselected, detected=detected)
+        else:
+            platform_ids = _prompt_platforms(registry)
 
     platform_ids = normalize_platform_ids(platform_ids)
     unknown = [item for item in platform_ids if item not in registry]
@@ -237,12 +304,28 @@ def list_cmd(
     refresh: Annotated[
         bool, typer.Option("--refresh", help="先刷新远端 catalog 再对比版本")
     ] = False,
+    scope: Annotated[str | None, typer.Option(help="按作用域筛选：global/project")] = None,
+    external: Annotated[
+        bool, typer.Option("--external", help="扫描本机已安装的外部收藏技能")
+    ] = False,
 ) -> None:
-    """汇总本机安装与可用更新，也可查看路径明细或远端资产。"""
+    """汇总本机安装与可用更新，也可查看路径明细、外部收藏或远端资产。"""
+    if scope is not None and scope not in {"global", "project"}:
+        raise typer.BadParameter(f"不支持的作用域：{scope!r}（可选：global、project）")
     if remote and details:
         raise typer.BadParameter("--details 只适用于本机安装，不能与 --remote 同用")
     if remote and outdated:
         raise typer.BadParameter("--outdated 只适用于本机安装，不能与 --remote 同用")
+    if remote and external:
+        raise typer.BadParameter("--external 只适用于本机安装，不能与 --remote 同用")
+    if remote and scope is not None:
+        raise typer.BadParameter("--scope 只适用于本机安装，不能与 --remote 同用")
+    if external and outdated:
+        raise typer.BadParameter("--external 不能与 --outdated 同用")
+    if external and details:
+        raise typer.BadParameter("--external 不能与 --details 同用")
+    if external and scope == "project":
+        raise typer.BadParameter("--external 仅支持全局扫描，不能与 --scope project 同用")
 
     try:
         runtime = _build_runtime()
@@ -251,11 +334,33 @@ def list_cmd(
             _render_remote_catalog(catalog)
         else:
             catalog = _local_catalog_for_runtime(runtime, refresh=refresh)
+            if external:
+                if catalog is None:
+                    raise LifecycleError(
+                        "本地尚无 catalog 缓存，请先运行 atkits check 或加上 --refresh"
+                    )
+                home = runtime.home.path if hasattr(runtime.home, "path") else runtime.home
+                items = ExternalInstaller(
+                    catalog,
+                    home,
+                    os_name=_current_os_name(),
+                    env=os.environ,
+                ).list_installed()
+                _render_external_installed(items)
+                _render_cli_update_hint(catalog)
+                return
+
             if outdated and catalog is None:
                 raise LifecycleError(
                     "本地尚无 catalog 缓存，请先运行 atkits check 或加上 --refresh"
                 )
             reports = runtime.lifecycle.status()
+            if scope is not None:
+                reports = [
+                    report
+                    for report in reports
+                    if getattr(report.record, "scope", "global") == scope
+                ]
             if outdated:
                 reports = [
                     report
@@ -283,7 +388,7 @@ def list_cmd(
     except GitHubNetworkError as exc:
         err.print(f"[red]网络错误：[/red]{exc}")
         raise typer.Exit(3) from exc
-    except (LifecycleError, RegistryError) as exc:
+    except (LifecycleError, RegistryError, PlatformError) as exc:
         err.print(f"[red]错误：[/red]{exc}")
         raise typer.Exit(1) from exc
 
@@ -393,7 +498,7 @@ def migrate_skill_names(
 @app.command()
 def install(
     name: Annotated[str, typer.Argument(help="资产名，可写 name@version")],
-    kind: Annotated[str, typer.Option(help="资产类型：skill/plugin")] = "skill",
+    kind: Annotated[str | None, typer.Option(help="资产类型：skill/plugin（默认自动识别）")] = None,
     version: Annotated[str | None, typer.Option(help="指定版本")] = None,
     scope: Annotated[str, typer.Option(help="global/project")] = "global",
     platform: Annotated[str | None, typer.Option(help="平台，逗号分隔")] = None,
@@ -407,6 +512,8 @@ def install(
     project_root: Annotated[Path | None, typer.Option(help="项目根目录")] = None,
 ) -> None:
     """安装或切换到指定版本。"""
+    if kind is not None and kind not in {"skill", "plugin"}:
+        raise typer.BadParameter(f"不支持的资产类型：{kind!r}（可选：skill、plugin）")
     if "@" in name and version is None:
         name, parsed_version = name.rsplit("@", 1)
         version = parsed_version
@@ -436,13 +543,16 @@ def install(
             method = preset_data.method
     try:
         platform_ids = _select_install_platforms(
-            platform_ids, no_input=no_input, all_platforms=all_platforms
+            platform_ids,
+            no_input=no_input,
+            all_platforms=all_platforms,
+            home=runtime.home,
         )
     except PlatformError as exc:
         typer.echo(f"平台错误：{exc}", err=True)
         raise typer.Exit(2) from exc
 
-    if not editable and name in catalog.external_skills():
+    if not editable and kind is None and version is None and name in catalog.external_skills():
         home = runtime.home.path if hasattr(runtime.home, "path") else runtime.home
         try:
             external = ExternalInstaller(
@@ -463,23 +573,53 @@ def install(
     try:
         if editable:
             source = Path(name).expanduser().resolve()
-            if not source.is_dir() or not (source / "SKILL.md").is_file():
-                err.print("[red]editable 源目录必须包含 SKILL.md[/red]")
-                raise typer.Exit(2)
-            result = runtime.lifecycle.install_editable(
-                source,
-                scope=scope,
-                platform_ids=platform_ids,
-                project_root=project_root,
-            )
+            if kind is None:
+                if (source / "plugin.yaml").is_file() and not (source / "SKILL.md").is_file():
+                    resolved_kind = "plugin"
+                elif (source / "SKILL.md").is_file():
+                    resolved_kind = "skill"
+                else:
+                    err.print("[red]editable 源目录必须包含 SKILL.md 或 plugin.yaml[/red]")
+                    raise typer.Exit(2)
+            else:
+                resolved_kind = kind
+                required = "plugin.yaml" if resolved_kind == "plugin" else "SKILL.md"
+                if not source.is_dir() or not (source / required).is_file():
+                    err.print(f"[red]editable 源目录必须包含 {required}[/red]")
+                    raise typer.Exit(2)
+            if resolved_kind == "skill":
+                result = runtime.lifecycle.install_editable(
+                    source,
+                    scope=scope,
+                    platform_ids=platform_ids,
+                    project_root=project_root,
+                )
+            else:
+                result = runtime.lifecycle.install_editable(
+                    source,
+                    scope=scope,
+                    platform_ids=platform_ids,
+                    project_root=project_root,
+                    kind=resolved_kind,
+                )
         else:
+            if kind is not None:
+                resolved_kind = kind
+            else:
+                in_skills = name in catalog.names("skill")
+                in_plugins = name in catalog.names("plugin")
+                if in_skills and in_plugins:
+                    raise typer.BadParameter(
+                        f"catalog 中同时存在同名 skill 与 plugin {name!r}，请通过 --kind 指定"
+                    )
+                resolved_kind = "plugin" if in_plugins else "skill"
             if method is None:
                 if os_name == "windows" and not no_input and _has_interactive_terminal():
                     method = _prompt_install_method()
                 else:
                     method = "symlink"
             result = runtime.lifecycle.install(
-                kind,
+                resolved_kind,
                 name,
                 version,
                 scope=scope,
@@ -503,47 +643,109 @@ def install(
     targets = getattr(result, "targets", None)
     if targets and len(targets) > 1:
         console.print(
-            f"[green]已安装：[/green]{kind} {name} {result.version}（{len(targets)} 个目标）"
+            f"[green]已安装：[/green]{resolved_kind} {name} {result.version}（{len(targets)} 个目标）"
         )
         for target in targets:
             consumers = ",".join(normalize_platform_ids(target.consumers))
             console.print(f"  {_short(target.path)} [dim]({consumers})[/dim]")
     else:
         console.print(
-            f"[green]已安装：[/green]{kind} {name} {result.version} -> {_short(result.path)}"
+            f"[green]已安装：[/green]{resolved_kind} {name} {result.version} -> {_short(result.path)}"
+        )
+    if resolved_kind == "plugin":
+        console.print(
+            "[dim]提示：插件包已安装到目标目录，请在对应宿主中按插件目录或平台清单启用。[/dim]"
         )
 
 
 @app.command()
 def uninstall(
     name: Annotated[str, typer.Argument(help="资产名")],
-    kind: Annotated[str, typer.Option(help="资产类型：skill/plugin")] = "skill",
+    kind: Annotated[
+        str | None, typer.Option(help="资产类型：skill/plugin（默认按已安装记录自动识别）")
+    ] = None,
     scope: Annotated[str, typer.Option(help="global/project")] = "global",
     platform: Annotated[str | None, typer.Option(help="平台，逗号分隔")] = None,
+    all_platforms: Annotated[
+        bool, typer.Option("--all", help="卸载该资产的所有已安装平台")
+    ] = False,
+    no_input: Annotated[bool, typer.Option("--no-input", help="禁用交互")] = False,
     project_root: Annotated[Path | None, typer.Option(help="项目根目录")] = None,
 ) -> None:
     """卸载指定平台上的资产。"""
+    if kind is not None and kind not in {"skill", "plugin"}:
+        raise typer.BadParameter(f"不支持的资产类型：{kind!r}（可选：skill、plugin）")
+    if scope not in {"global", "project"}:
+        raise typer.BadParameter(f"不支持的作用域：{scope!r}（可选：global、project）")
     platform_ids = _split_platforms(platform)
-    if not platform_ids:
-        err.print("[red]请通过 --platform 指定要卸载的平台[/red]")
+    if platform_ids and all_platforms:
+        raise typer.BadParameter("不能同时指定 --platform 和 --all")
+    if scope == "project" and project_root is None:
+        err.print("[red]project 作用域卸载需要指定 --project-root[/red]")
         raise typer.Exit(2)
-    runtime = _build_runtime()
+
     try:
+        runtime = _build_runtime()
+        reports = runtime.lifecycle.status()
+        target_project_id = (
+            project_id(project_root) if scope == "project" and project_root is not None else None
+        )
+        matched_records = [
+            report.record
+            for report in reports
+            if report.record.name == name
+            and getattr(report.record, "scope", "global") == scope
+            and (
+                target_project_id is None
+                or getattr(report.record, "project_id", None) == target_project_id
+            )
+        ]
+        if kind is not None:
+            resolved_kind = kind
+        else:
+            matched_kinds = sorted({record.kind for record in matched_records})
+            if len(matched_kinds) > 1:
+                raise typer.BadParameter(
+                    f"同时安装了同名 skill 与 plugin {name!r}，请通过 --kind 指定"
+                )
+            resolved_kind = matched_kinds[0] if matched_kinds else "skill"
+
+        kind_records = [record for record in matched_records if record.kind == resolved_kind]
+        installed_platforms = normalize_platform_ids(
+            consumer for record in kind_records for consumer in record.consumers
+        )
+        if all_platforms:
+            if not installed_platforms:
+                raise LifecycleError(f"未找到 {resolved_kind} {name!r} 在 {scope} 的已安装平台")
+            platform_ids = installed_platforms
+        elif not platform_ids:
+            if no_input or not _has_interactive_terminal():
+                err.print("[red]请通过 --platform 或 --all 指定要卸载的平台[/red]")
+                raise typer.Exit(2)
+            if not installed_platforms:
+                raise LifecycleError(f"未找到 {resolved_kind} {name!r} 在 {scope} 的已安装平台")
+            platform_ids = _prompt_uninstall_platforms(installed_platforms, load_registry())
+
         runtime.lifecycle.uninstall(
-            kind,
+            resolved_kind,
             name,
             scope=scope,
             platform_ids=normalize_platform_ids(platform_ids),
             project_root=project_root,
         )
-    except (LifecycleError, InstallConflict) as exc:
+    except (LifecycleError, InstallConflict, PlatformError) as exc:
         err.print(f"[red]卸载失败：[/red]{exc}")
         raise typer.Exit(1) from exc
-    console.print(f"[green]已卸载：[/green]{kind} {name} @ {scope}")
+    console.print(f"[green]已卸载：[/green]{resolved_kind} {name} @ {scope}")
 
 
 def _resolve_update_kind(
-    reports: list[StatusReport], name: str, scope: str, kind: str | None
+    reports: list[StatusReport],
+    name: str,
+    scope: str,
+    kind: str | None,
+    *,
+    project_id_value: str | None = None,
 ) -> str:
     if kind is not None:
         if kind not in {"skill", "plugin"}:
@@ -553,7 +755,12 @@ def _resolve_update_kind(
         {
             report.record.kind
             for report in reports
-            if report.record.name == name and getattr(report.record, "scope", "global") == scope
+            if report.record.name == name
+            and getattr(report.record, "scope", "global") == scope
+            and (
+                project_id_value is None
+                or getattr(report.record, "project_id", None) == project_id_value
+            )
         }
     )
     if len(matched_kinds) > 1:
@@ -569,7 +776,11 @@ def update(
     kind: Annotated[
         str | None, typer.Option(help="资产类型：skill/plugin（默认按已安装记录自动识别）")
     ] = None,
-    scope: Annotated[str, typer.Option(help="global/project")] = "global",
+    scope: Annotated[
+        str | None,
+        typer.Option(help="global/project（默认：单资产 global；--all 涵盖全局及可核实项目）"),
+    ] = None,
+    project_root: Annotated[Path | None, typer.Option(help="项目根目录")] = None,
     all_assets: Annotated[
         bool, typer.Option("--all", help="批量更新所有可更新的已安装资产")
     ] = False,
@@ -581,26 +792,61 @@ def update(
         raise typer.BadParameter("请指定要更新的资产名，或使用 --all 更新全部可更新资产")
     if kind is not None and kind not in {"skill", "plugin"}:
         raise typer.BadParameter(f"不支持的资产类型：{kind!r}（可选：skill、plugin）")
+    if scope is not None and scope not in {"global", "project"}:
+        raise typer.BadParameter(f"不支持的作用域：{scope!r}（可选：global、project）")
+    if scope == "global" and project_root is not None:
+        raise typer.BadParameter("--scope global 不能与 --project-root 同用")
+
+    effective_scope = "project" if project_root is not None and scope is None else scope
 
     try:
         runtime = _build_runtime()
         catalog = runtime.lifecycle.check()
         reports = runtime.lifecycle.status()
         if all_assets:
-            if scope != "global":
-                raise LifecycleError(
-                    "project update requires project_root and is not supported yet"
-                )
             records = [report.record for report in reports]
-            groups = collect_outdated_groups(records, catalog, scope="global", kind=kind)
-            project_groups = collect_outdated_groups(records, catalog, scope="project", kind=kind)
+            target_project_id = project_id(project_root) if project_root is not None else None
+            groups = collect_outdated_groups(records, catalog, scope=effective_scope, kind=kind)
+            if target_project_id is not None:
+                groups = [group for group in groups if group.project_id == target_project_id]
+
+            updatable: list[tuple[object, Path | None]] = []
+            unresolvable_projects = []
+            for group in groups:
+                if group.scope == "project":
+                    resolved_root = (
+                        project_root.expanduser().resolve()
+                        if project_root is not None
+                        else group.project_root
+                    )
+                    if resolved_root is None:
+                        unresolvable_projects.append(group)
+                    else:
+                        updatable.append((group, resolved_root))
+                else:
+                    updatable.append((group, None))
+
             failures = 0
-            if not groups:
-                console.print("所有已安装的全局技能与插件均为最新版本。")
+            if not updatable and not unresolvable_projects:
+                console.print(
+                    "所有已安装的全局技能与插件均为最新版本。"
+                    if effective_scope == "global"
+                    else "所有已安装的技能与插件均为最新版本。"
+                )
             else:
-                for group in groups:
+                for group, call_root in updatable:
                     try:
-                        result = runtime.lifecycle.update(group.kind, group.name, scope="global")
+                        if call_root is None:
+                            result = runtime.lifecycle.update(
+                                group.kind, group.name, scope=group.scope
+                            )
+                        else:
+                            result = runtime.lifecycle.update(
+                                group.kind,
+                                group.name,
+                                scope=group.scope,
+                                project_root=call_root,
+                            )
                     except GitHubNetworkError:
                         raise
                     except (
@@ -614,13 +860,18 @@ def update(
                         err.print(f"[red]更新失败：[/red]{group.kind} {group.name}：{exc}")
                         continue
                     prev = ", ".join(group.current_versions)
-                    console.print(
-                        f"[green]已更新：[/green]{group.kind} {group.name} {prev} -> {result.version}"
+                    scope_note = (
+                        f" @ {_short(call_root)}" if group.scope == "project" and call_root else ""
                     )
-            if project_groups:
+                    console.print(
+                        f"[green]已更新：[/green]{group.kind} {group.name} "
+                        f"{prev} -> {result.version}{scope_note}"
+                    )
+            if unresolvable_projects:
                 console.print(
-                    f"[yellow]提示：检测到 {len(project_groups)} 个项目级安装有新版本；"
-                    "项目级暂不支持自动 update，请在对应项目下重新执行 atkits install。[/yellow]"
+                    f"[yellow]提示：检测到 {len(unresolvable_projects)} 个项目级安装有新版本"
+                    "但无法核实项目目录；请进入对应项目并通过 "
+                    "atkits update <名称> --scope project --project-root <路径> 更新。[/yellow]"
                 )
             _render_cli_update_hint(catalog)
             if failures:
@@ -628,18 +879,35 @@ def update(
             return
 
         assert name is not None
-        resolved_kind = _resolve_update_kind(reports, name, scope, kind)
+        single_scope = effective_scope or "global"
+        target_project_id = (
+            project_id(project_root)
+            if single_scope == "project" and project_root is not None
+            else None
+        )
+        resolved_kind = _resolve_update_kind(
+            reports, name, single_scope, kind, project_id_value=target_project_id
+        )
         prev_versions = sorted(
             {
                 report.record.version
                 for report in reports
                 if report.record.kind == resolved_kind
                 and report.record.name == name
-                and getattr(report.record, "scope", "global") == scope
+                and getattr(report.record, "scope", "global") == single_scope
+                and (
+                    target_project_id is None
+                    or getattr(report.record, "project_id", None) == target_project_id
+                )
                 and report.record.version
             }
         )
-        result = runtime.lifecycle.update(resolved_kind, name, scope=scope)
+        if project_root is None:
+            result = runtime.lifecycle.update(resolved_kind, name, scope=single_scope)
+        else:
+            result = runtime.lifecycle.update(
+                resolved_kind, name, scope=single_scope, project_root=project_root
+            )
     except GitHubNetworkError as exc:
         err.print(f"[red]网络错误：[/red]{exc}")
         raise typer.Exit(3) from exc
@@ -663,9 +931,18 @@ def update(
 def doctor(
     fix: Annotated[bool, typer.Option("--fix", help="尝试修复受管目标")] = False,
 ) -> None:
-    """检查并可选修复本地安装。"""
-    runtime = _build_runtime()
-    reports = runtime.lifecycle.doctor(fix=fix)
+    """检查环境配置并可选修复本地安装。"""
+    try:
+        runtime = _build_runtime()
+        reports = runtime.lifecycle.doctor(fix=fix)
+    except GitHubNetworkError as exc:
+        err.print(f"[red]网络错误：[/red]{exc}")
+        raise typer.Exit(3) from exc
+    except (LifecycleError, InstallConflict, RegistryError, PackageError, GitHubError) as exc:
+        err.print(f"[red]检查失败：[/red]{exc}")
+        raise typer.Exit(1) from exc
+    if isinstance(runtime.home, AtkitsHome):
+        _render_doctor_environment(runtime.home)
     _render_status(reports)
 
 
@@ -801,6 +1078,46 @@ def _render_cli_update_hint(catalog: Catalog | None) -> None:
         )
 
 
+def _render_doctor_environment(home: AtkitsHome) -> None:
+    config = home.load_config()
+    repo = config.get("registry_repo") or "-"
+    token_status = (
+        "[green]已配置[/green]"
+        if _token_from_env()
+        else "[yellow]未配置（公开或仅离线缓存）[/yellow]"
+    )
+    if home.catalog_path.is_file():
+        try:
+            read_catalog = read_cached_catalog(home)
+            catalog_status = f"[green]可用[/green]（{len(read_catalog.names('skill'))} 技能，{len(read_catalog.names('plugin'))} 插件）"
+        except RegistryError as exc:
+            catalog_status = f"[red]损坏[/red]（{exc}）"
+    else:
+        catalog_status = "[yellow]缺失（运行 atkits check 获取）[/yellow]"
+    console.print(
+        f"环境检查：数据目录 {_short(home.path)} · 仓库 {repo} · Token {token_status} · catalog {catalog_status}"
+    )
+
+
+def _render_external_installed(items: list[ExternalInstalledItem]) -> None:
+    if not items:
+        console.print("本机未检测到已安装的外部收藏技能。")
+        return
+    table = Table(title=f"本机外部收藏技能（{len(items)}）")
+    table.add_column("名称")
+    table.add_column("来源仓库")
+    table.add_column("已检测平台", overflow="fold")
+    table.add_column("路径", overflow="fold")
+    for item in items:
+        table.add_row(
+            item.name,
+            item.source or "-",
+            ", ".join(item.platforms),
+            "\n".join(_short(path) for path in item.paths),
+        )
+    console.print(table)
+
+
 def _render_check_report(reports: list[StatusReport], catalog: Catalog) -> None:
     console.print("[green]已刷新远端 catalog。[/green]")
     records = [report.record for report in reports]
@@ -822,10 +1139,7 @@ def _render_check_report(reports: list[StatusReport], catalog: Catalog) -> None:
     table.add_column("最新版本")
     table.add_column("范围")
     table.add_column("平台", overflow="fold")
-    has_global = False
     for group in outdated_groups:
-        if group.scope == "global":
-            has_global = True
         table.add_row(
             group.kind,
             group.name,
@@ -835,8 +1149,7 @@ def _render_check_report(reports: list[StatusReport], catalog: Catalog) -> None:
             ", ".join(group.consumers),
         )
     console.print(table)
-    if has_global:
-        console.print("[dim]运行 atkits update <名称> 或 atkits update --all 更新全局安装。[/dim]")
+    console.print("[dim]运行 atkits update <名称> 或 atkits update --all 更新可更新安装。[/dim]")
     _render_cli_update_hint(catalog)
 
 

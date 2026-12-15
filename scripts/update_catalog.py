@@ -8,6 +8,8 @@ import re
 from pathlib import Path
 from typing import Any
 
+from packaging.version import InvalidVersion
+from packaging.version import Version as Pep440Version
 from semver import Version
 
 if __package__:
@@ -56,10 +58,10 @@ def build_catalog(
         _add_asset_version(catalog, kind, name, version, release)
 
     for section in ("skills", "plugins"):
-        for name, versions in catalog[section].items():
+        for versions in catalog[section].values():
             versions["latest"] = _latest_stable(versions["versions"])
     if catalog["cli"]["versions"]:
-        catalog["cli"]["latest"] = _latest_stable(catalog["cli"]["versions"])
+        catalog["cli"]["latest"] = _latest_stable_cli(catalog["cli"]["versions"])
 
     external = favorites.get("external_skills")
     if isinstance(external, dict):
@@ -118,14 +120,15 @@ def _add_asset_version(
 
 def _add_cli_version(catalog: dict[str, Any], version: str, release: dict[str, Any]) -> None:
     try:
-        Version.parse(version)
-    except ValueError as exc:
-        raise CatalogBuildError(f"invalid CLI SemVer {version!r}") from exc
+        parsed = Pep440Version(version)
+    except InvalidVersion as exc:
+        raise CatalogBuildError(f"invalid CLI PEP 440 version {version!r}") from exc
     assets = release.get("assets")
     asset = _select_asset(assets, ".whl", f"CLI {version}")
-    if version in catalog["cli"]["versions"]:
+    versions = catalog["cli"]["versions"]
+    if version in versions or any(Pep440Version(existing) == parsed for existing in versions):
         raise CatalogBuildError(f"duplicate CLI version {version}")
-    catalog["cli"]["versions"][version] = {
+    versions[version] = {
         "asset_id": asset.get("id"),
         "archive": asset.get("name"),
         "sha256": _sha256_from_asset(asset),
@@ -161,8 +164,17 @@ def _latest_stable(versions: dict[str, Any]) -> str | None:
     for version in versions:
         parsed = Version.parse(version)
         if parsed.prerelease is None:
-            stable.append(parsed)
-    return str(max(stable)) if stable else None
+            stable.append((parsed, version))
+    return max(stable, key=lambda item: item[0])[1] if stable else None
+
+
+def _latest_stable_cli(versions: dict[str, Any]) -> str | None:
+    stable = []
+    for version in versions:
+        parsed = Pep440Version(version)
+        if not parsed.is_prerelease:
+            stable.append((parsed, version))
+    return max(stable, key=lambda item: item[0])[1] if stable else None
 
 
 def main() -> int:

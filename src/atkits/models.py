@@ -8,6 +8,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from packaging.version import InvalidVersion
+from packaging.version import Version as Pep440Version
 from semver import Version
 
 ASSET_KINDS = frozenset({"skill", "plugin", "cli"})
@@ -33,7 +35,7 @@ class AssetVersion:
     sha256: str
     source_revision: str | None = None
     description: str | None = None
-    parsed_version: Version = field(init=False, compare=False, repr=False)
+    parsed_version: Version | Pep440Version = field(init=False, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.kind, str) or self.kind not in ASSET_KINDS:
@@ -41,10 +43,18 @@ class AssetVersion:
         _validate_name(self.name)
         if not isinstance(self.version, str):
             raise RegistryError(f"{self.name}: version must be a string")
-        try:
-            object.__setattr__(self, "parsed_version", Version.parse(self.version))
-        except ValueError as exc:
-            raise RegistryError(f"invalid SemVer {self.version!r} for {self.name}") from exc
+        if self.kind == "cli":
+            try:
+                object.__setattr__(self, "parsed_version", Pep440Version(self.version))
+            except InvalidVersion as exc:
+                raise RegistryError(
+                    f"invalid PEP 440 version {self.version!r} for {self.name}"
+                ) from exc
+        else:
+            try:
+                object.__setattr__(self, "parsed_version", Version.parse(self.version))
+            except ValueError as exc:
+                raise RegistryError(f"invalid SemVer {self.version!r} for {self.name}") from exc
         if isinstance(self.asset_id, bool) or not isinstance(self.asset_id, int):
             raise RegistryError(f"{self.name}: asset_id must be an integer")
         if self.asset_id <= 0:
@@ -55,6 +65,12 @@ class AssetVersion:
             raise RegistryError(f"{self.name}: sha256 must be 64 lowercase hex characters")
         _validate_optional_str(self.name, "source_revision", self.source_revision)
         _validate_optional_str(self.name, "description", self.description)
+
+    @property
+    def is_prerelease(self) -> bool:
+        if isinstance(self.parsed_version, Pep440Version):
+            return self.parsed_version.is_prerelease
+        return self.parsed_version.prerelease is not None
 
 
 @dataclass(frozen=True)
@@ -74,6 +90,7 @@ class InstallTarget:
     source_path: Path | None = None
     artifact_sha256: str | None = None
     content_sha256: str | None = None
+    project_root: Path | None = None
 
     @property
     def target_path(self) -> Path:
@@ -168,7 +185,7 @@ class Catalog:
 
     def latest(self, kind: str, name: str) -> AssetVersion:
         versions = self._versions(kind, name)
-        stable = [asset for asset in versions.values() if asset.parsed_version.prerelease is None]
+        stable = [asset for asset in versions.values() if not asset.is_prerelease]
         if not stable:
             raise RegistryError(f"{name}: no stable version available")
         return max(stable, key=lambda asset: asset.parsed_version)

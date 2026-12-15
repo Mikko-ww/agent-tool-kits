@@ -31,10 +31,11 @@ Codex / Cursor / OpenCode / Claude / ...
 
 ```bash
 export ATKITS_GITHUB_TOKEN="github_pat_xxx"
-curl -fsSL https://example.com/install-atkits.sh | bash
+gh api repos/Mikko-ww/agent-tool-kits/contents/scripts/install-atkits.sh \
+  -H "Accept: application/vnd.github.raw" | bash
 ```
 
-也可以在仓库内执行：
+也可以在仓库内直接执行：
 
 ```bash
 scripts/install-atkits.sh
@@ -61,11 +62,13 @@ atkits list --remote          # 分组查看远端自有技能、插件、CLI、
 atkits list                   # 按资产汇总本机安装与最新可用版本（默认读缓存 catalog）
 atkits list --refresh         # 先刷新远端 catalog，再对比本机安装版本
 atkits list --outdated        # 仅列出有可用更新的本机安装
+atkits list --scope project   # 按作用域筛选本机安装（global / project）
+atkits list --external        # 扫描本机已安装的外部收藏技能
 atkits list --details         # 查看每个安装路径的明细与最新版本
 atkits check                  # 强制刷新 catalog 并汇总本机可更新项
 atkits status                 # 检查本机安装健康状态
 
-atkits install <name>         # 在终端中打开平台多选菜单
+atkits install <name>         # 自动识别类型，并在终端中打开平台多选菜单（标注已检测平台）
 atkits install <name>@1.0.0   # 安装指定版本
 atkits install <name> --platform codex,cursor
 atkits install <name> --scope global --method symlink
@@ -73,10 +76,12 @@ atkits install <name> --preset daily-coding
 atkits install <path> --editable
 
 atkits update <name>          # 刷新 catalog 并更新到最新稳定版（自动识别 skill/plugin）
-atkits update --all           # 刷新 catalog 并批量更新所有可更新的全局资产
+atkits update <name> --scope project --project-root "$PWD"  # 更新项目级安装
+atkits update --all           # 刷新 catalog 并批量更新所有可更新的全局及可核实项目级资产
+atkits uninstall <name>       # 在终端交互选择要卸载的已安装平台（或指定 --platform / --all）
 atkits uninstall <name> --platform codex
-atkits doctor                 # 检查本地状态
-atkits doctor --fix           # 修复受管损坏目标
+atkits doctor                 # 检查配置、token、catalog 与本地安装健康状态
+atkits doctor --fix           # 修复受管损坏目标与缺失缓存包
 atkits cache prune            # 清理未引用版本包
 
 atkits self-update            # 更新 CLI wheel
@@ -84,9 +89,9 @@ atkits platforms              # 查看平台路径定义
 atkits --version
 ```
 
-`atkits list` 默认读取本地缓存 `catalog.json` 显示「最新」列（有新版本时标注 `(可更新)`，并一并提示 CLI 自身新版本；加 `--refresh` 可先联网刷新 catalog，加 `--outdated` 仅筛选可更新项）。同一资产、同版本且健康状态相同的平台会合并显示；版本或状态不同时，分行标明对应平台。用 `--details` 查看各安装路径。
+`atkits list` 默认读取本地缓存 `catalog.json` 显示「最新」列（有新版本时标注 `(可更新)`，并一并提示 CLI 自身新版本；加 `--refresh` 可先联网刷新 catalog，加 `--outdated` 仅筛选可更新项，加 `--scope` 按 `global`/`project` 筛选，加 `--external` 扫描已安装的外部收藏技能）。同一资产、同版本且健康状态相同的平台会合并显示；版本或状态不同时，分行标明对应平台。用 `--details` 查看各安装路径。
 
-平台菜单显示平台名称和 ID，默认不勾选。可键入名称或 ID 搜索，再用 ↑/↓ 移动、空格勾选、回车确认；按 Ctrl+C 取消。安装范围默认是 `global`。
+平台菜单显示平台名称和 ID，对本机已检测到的平台会附加 `[已检测]` 提示，默认不勾选（仅在 `config.toml` 中显式配置 `preferred_platforms` 时预选对应项）。可键入名称或 ID 搜索，再用 ↑/↓ 移动、空格勾选、回车确认；按 Ctrl+C 取消。安装范围默认是 `global`。
 
 Windows 交互安装发布版时，如果没有通过 `--method` 或预设选定安装方式，会显示 `copy` / `symlink` 菜单，推荐并默认选中 `copy`；确认后才执行安装。Windows 下显式提供的 `--method` 可覆盖预设的安装方式。macOS、Linux 和非交互安装的默认方式仍为 `symlink`；`--editable` 仍只使用符号链接，外部技能仍由 `npx skills` 安装。
 

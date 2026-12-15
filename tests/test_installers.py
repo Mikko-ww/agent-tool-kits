@@ -63,3 +63,21 @@ def test_health_reports_expected_states(
     assert installer.health(plugin_record) is True
     (plugin_record.target_path / "changed.txt").write_text("changed")
     assert installer.health(plugin_record) is False
+
+
+def test_health_rejects_empty_package_dir_dangling_symlink_and_symlink_inside_copy(
+    installer, skill_record, package_dir, plugin_record, package_v2, tmp_path: Path
+):
+    import shutil
+
+    installer.install(skill_record, package_dir)
+    shutil.rmtree(package_dir)
+    package_dir.mkdir()
+    assert installer.health(skill_record) is False
+
+    package_dir.rmdir()
+    assert installer.health(skill_record) is False
+
+    installer.install(plugin_record, package_v2)
+    (plugin_record.target_path / "bad-link").symlink_to(tmp_path)
+    assert installer.health(plugin_record) is False
