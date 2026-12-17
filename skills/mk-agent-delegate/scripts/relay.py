@@ -3,7 +3,7 @@
 mk-agent-delegate unified CLI relay.
 
 Host-agnostic, zero-dependency bridge for delegating tasks from any orchestrator
-agent to local coding agent CLIs (grok, codex, claude).
+agent to local coding agent CLIs (grok, codex, claude, agy).
 
 Subcommands:
   doctor   Inspect discovered worker CLIs, environment, config, and recursion state
@@ -52,7 +52,7 @@ except ImportError:  # pragma: no cover - Windows
 
 SKILL_NAME = "mk-agent-delegate"
 SCHEMA_VERSION = "0.4.0"
-SUPPORTED_AGENTS = ("grok", "claude", "codex")
+SUPPORTED_AGENTS = ("grok", "claude", "codex", "agy")
 SUPPORTED_MODES = ("ro", "edit", "auto")
 SUPPORTED_TRANSPORTS = ("cli", "acp")
 ACP_EXPLICIT_MESSAGE = (
@@ -60,8 +60,16 @@ ACP_EXPLICIT_MESSAGE = (
     "opt in to native ACP with --ro-transport acp, or use --transport cli."
 )
 ACP_LEGACY_MESSAGE = "This task predates the ACP read-only policy; start a new ACP task."
-ACP_PROVIDER_HOME = {"grok": "GROK_HOME", "claude": "CLAUDE_CONFIG_DIR"}
-NATIVE_ACP_AGENTS = frozenset({"grok"})
+ACP_PROVIDER_HOME: dict[str, str | None] = {
+    "grok": "GROK_HOME",
+    "claude": "CLAUDE_CONFIG_DIR",
+    "agy": None,
+}
+NATIVE_ACP_AGENTS = frozenset({"grok", "agy"})
+AGY_DEFAULT_CLI_MODEL = "gemini-4-neon-medium"
+AGY_TERMINAL_STATUSES = frozenset(
+    {"SUCCESS", "ERROR", "CANCELED", "INTERRUPTED", "INVALID", "WAITING", "RUNNING"}
+)
 ACP_AUTH_MODES = ("env", "local-login")
 # A borrowed subscription login is for the native service, not inherited
 # proxy, alternate provider, or authentication overrides.
@@ -118,6 +126,7 @@ AGENT_DEFAULT_ALLOWED_KEYS: dict[str, tuple[str, ...]] = {
     ),
     "claude": ("transport", "ro_transport", "model", "effort", "max_budget_usd", "env_allowlist"),
     "codex": ("transport", "ro_transport", "model", "effort", "env_allowlist"),
+    "agy": ("transport", "ro_transport", "model", "effort", "env_allowlist"),
 }
 
 # No generic credentials, shell startup overrides, or arbitrary environment prefixes.
@@ -192,6 +201,15 @@ AGENT_WORKER_ENV = {
             "OPENAI_BASE_URL",
         }
     ),
+    "agy": frozenset(
+        {
+            "GEMINI_API_KEY",
+            "GOOGLE_CLOUD_PROJECT",
+            "GOOGLE_CLOUD_LOCATION",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "CLOUDSDK_CORE_PROJECT",
+        }
+    ),
 }
 ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
@@ -199,6 +217,7 @@ BIN_ENV_OVERRIDES = {
     "grok": "MK_DELEGATE_GROK_BIN",
     "codex": "MK_DELEGATE_CODEX_BIN",
     "claude": "MK_DELEGATE_CLAUDE_BIN",
+    "agy": "MK_DELEGATE_AGY_BIN",
 }
 
 MANAGED_WORKTREE_MARKER = "mk-agent-delegate-managed"
@@ -227,6 +246,12 @@ GIT_MUTATION_DENY_RULES = (
     "Bash(git push*)",
     "Bash(git commit*)",
     "Bash(git reset --hard*)",
+)
+# Antigravity `command(...)` matches exact token prefixes, not `*` globs.
+AGY_GIT_MUTATION_DENY_RULES = (
+    "command(git push)",
+    "command(git commit)",
+    "command(git reset --hard)",
 )
 
 
@@ -1083,7 +1108,7 @@ def parse_worker_output(
 ) -> tuple[str | None, str, dict[str, Any], bool, str | None, list[str]]:
     """
     Extract (session_id, final_message, usage_meta, reported_error, error_reason, parse_warnings)
-    across grok / codex / claude outputs.
+    across grok / codex / claude / agy outputs.
     """
     objs = extract_json_objects(stdout_text)
     session_keys = (
@@ -1095,6 +1120,17 @@ def parse_worker_output(
         "conversationId",
     )
     parse_warnings: list[str] = []
+
+    def _extract_agy_result(obj: dict[str, Any]) -> dict[str, Any] | None:
+        if obj.get("event") == "result" and isinstance(obj.get("result"), dict):
+            return obj["result"]
+        if (
+            agent == "agy"
+            and isinstance(obj.get("status"), str)
+            and obj["status"] in AGY_TERMINAL_STATUSES
+        ):
+            return obj
+        return None
 
     # 1. Prefer top-level session_id across objects before recursive fallback
     raw_session_id: str | None = None
@@ -1128,11 +1164,24 @@ def parse_worker_output(
         for k in ("total_cost_usd", "cost_usd", "usage", "duration_ms", "num_turns", "model"):
             if k in obj and k not in usage_meta:
                 usage_meta[k] = obj[k]
+        if (agy_res := _extract_agy_result(obj)) is not None:
+            for k in ("usage", "num_turns", "duration_seconds", "model"):
+                if k in agy_res and k not in usage_meta:
+                    usage_meta[k] = agy_res[k]
+        if (
+            obj.get("event") == "init"
+            and isinstance(obj.get("init"), dict)
+            and "model" in obj["init"]
+            and "model" not in usage_meta
+        ):
+            usage_meta["model"] = obj["init"]["model"]
 
     reported_error = False
     error_reason: str | None = None
 
     def _is_terminal_envelope(obj: dict[str, Any]) -> bool:
+        if _extract_agy_result(obj) is not None:
+            return True
         t = obj.get("type")
         if t in ("result", "turn.completed", "turn.failed"):
             return True
@@ -1145,7 +1194,27 @@ def parse_worker_output(
         last_idx = terminal_indices[-1]
         last_term = objs[last_idx]
         term_type = last_term.get("type")
-        if term_type == "turn.failed":
+        if (agy_res := _extract_agy_result(last_term)) is not None:
+            status = agy_res.get("status")
+            if status != "SUCCESS":
+                reported_error = True
+                error_reason = str(agy_res.get("error") or f"status={status}")
+            denied = agy_res.get("denied_actions")
+            if isinstance(denied, list) and denied:
+                names = [
+                    str(d.get("action") or d.get("display_name") or "unknown")
+                    for d in denied
+                    if isinstance(d, dict)
+                ] or ["unknown"]
+                parse_warnings.append(
+                    f"Antigravity headless mode denied tool action(s): {', '.join(names)}."
+                )
+                if not reported_error and not (
+                    isinstance(agy_res.get("response"), str) and agy_res["response"].strip()
+                ):
+                    reported_error = True
+                    error_reason = f"denied_actions: {', '.join(names)}"
+        elif term_type == "turn.failed":
             reported_error = True
             error_reason = str(last_term.get("error") or last_term.get("message") or "turn.failed")
         elif term_type == "turn.completed":
@@ -1187,6 +1256,11 @@ def parse_worker_output(
 
     if not final_message and objs:
         for obj in reversed(objs):
+            if (agy_res := _extract_agy_result(obj)) is not None:
+                resp = agy_res.get("response")
+                if isinstance(resp, str) and resp.strip():
+                    final_message = resp.strip()
+                    break
             if agent == "claude" and isinstance(obj.get("result"), str) and obj["result"].strip():
                 final_message = obj["result"].strip()
                 break
@@ -1417,6 +1491,60 @@ def build_cli_invocation(
             cmd.extend(["--system-prompt-snapshot", "off", f"--resume={session_id}"])
         return cmd, wrapped_prompt_text, flag_warnings
 
+    if agent == "agy":
+        extra_allowed = (
+            [tok.strip() for tok in effective_allowed.split(",") if tok.strip()]
+            if effective_allowed
+            else []
+        )
+        if mode == "ro":
+            # Avoid `--mode plan` which forces implementation_plan.md and stalls for approval.
+            permissions: dict[str, Any] = {"deny": ["write_file(*)", "command(*)"]}
+        elif mode == "edit":
+            permissions = {
+                "allow": [f"write_file({effective_cwd.resolve()})", *extra_allowed],
+                "deny": list(AGY_GIT_MUTATION_DENY_RULES) if extra_allowed else ["command(*)"],
+            }
+        else:
+            permissions = {
+                "allow": [f"write_file({effective_cwd.resolve()})", "command(*)", *extra_allowed],
+                "deny": list(AGY_GIT_MUTATION_DENY_RULES),
+            }
+        settings_json = json.dumps(
+            {"permissions": permissions}, ensure_ascii=False, separators=(",", ":")
+        )
+        effective_model = model or AGY_DEFAULT_CLI_MODEL
+        cmd = [
+            binary,
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--disable-slash-commands",
+            "--sandbox",
+            "--model",
+            effective_model,
+            "--settings",
+            settings_json,
+        ]
+        if mode == "edit":
+            cmd.extend(["--mode", "accept-edits"])
+        elif mode == "auto":
+            cmd.extend(["--mode", "auto"])
+        if effort:
+            cmd.extend(["--effort", effort])
+        if session_id:
+            cmd.extend(["--conversation", session_id])
+        stdin_payload = (
+            json.dumps(
+                {"event": "user", "message": {"content": wrapped_prompt_text}},
+                ensure_ascii=False,
+                allow_nan=False,
+            )
+            + "\n"
+        )
+        return cmd, stdin_payload, flag_warnings
+
     raise ValueError(f"Unsupported agent: {agent}")
 
 
@@ -1453,11 +1581,14 @@ def build_worker_env(cfg: dict[str, Any], agent: str, task_id: str, depth: int) 
 def discover_acp(adapter: str) -> dict[str, Any]:
     """Inspect a local adapter without executing it or installing dependencies."""
     if adapter not in ACP_PROVIDER_HOME:
-        return {"status": "disabled_by_policy", "hint": "ACP supports Grok and Claude only."}
+        return {
+            "status": "disabled_by_policy",
+            "hint": "ACP supports Grok, Claude, and Antigravity (agy) only.",
+        }
     if sys.platform != "darwin" or not os.access(acp_client.SANDBOX_EXEC, os.X_OK):
         return {"status": "sandbox_unavailable", "hint": "ACP requires macOS sandbox-exec."}
-    if adapter == "grok":
-        return discover_binary("grok")
+    if adapter in ("grok", "agy"):
+        return discover_binary(adapter)
     path = shutil.which("claude-agent-acp", path=build_child_path(os.environ.get("PATH", "")))
     if not path:
         return {
@@ -1486,8 +1617,15 @@ def prepare_acp_launch(
         env[name] = str(state)
     for name in ("TMPDIR", "TMP", "TEMP", "XDG_RUNTIME_DIR"):
         env[name] = str(scratch)
-    env[ACP_PROVIDER_HOME[agent]] = str(state)
-    argv = [binary, "agent", "--no-leader", "stdio"] if agent == "grok" else [binary]
+    provider_home_var = ACP_PROVIDER_HOME.get(agent)
+    if provider_home_var:
+        env[provider_home_var] = str(state)
+    if agent == "grok":
+        argv = [binary, "agent", "--no-leader", "stdio"]
+    elif agent == "agy":
+        argv = [binary, "acp", "--disable-telemetry"]
+    else:
+        argv = [binary]
     return acp_client.readonly_command(argv, state, scratch, workspace), env
 
 
@@ -1885,6 +2023,13 @@ def make_default_config() -> dict[str, Any]:
                 "effort": None,
                 "env_allowlist": [],
             },
+            "agy": {
+                "transport": None,
+                "ro_transport": None,
+                "model": None,
+                "effort": None,
+                "env_allowlist": [],
+            },
         },
     }
 
@@ -2140,7 +2285,7 @@ def render_config_jsonc(cfg: dict[str, Any]) -> str:
         f'  "schema_version": {jd(norm["schema_version"])},',
         "",
         "  // 允许调用的 Agent 白名单（未列入的 Agent 将被跳过，显式调用时默认拦截）",
-        '  // 可选值："grok"、"claude"、"codex"',
+        '  // 可选值："grok"、"claude"、"codex"、"agy"',
         f'  "enabled_agents": {jd(norm["enabled_agents"])},',
         "",
         "  // 调用优先级（从高到低）；使用 `--agent auto`（或省略 `--agent`）时按此顺序选取首个可用 Agent",
@@ -2184,6 +2329,13 @@ def render_config_jsonc(cfg: dict[str, Any]) -> str:
         f'      "model": {jd(ad["codex"]["model"])},     // null 表示沿用 codex 本机默认模型',
         f'      "effort": {jd(ad["codex"]["effort"])},',
         f'      "env_allowlist": {jd(ad["codex"]["env_allowlist"])}',
+        "    },",
+        '    "agy": {',
+        f'      "transport": {jd(ad["agy"]["transport"])},',
+        *ro_transport_lines("agy"),
+        f'      "model": {jd(ad["agy"]["model"])},     // null 表示 CLI 默认 {AGY_DEFAULT_CLI_MODEL}',
+        f'      "effort": {jd(ad["agy"]["effort"])},',
+        f'      "env_allowlist": {jd(ad["agy"]["env_allowlist"])}',
         "    }",
         "  }",
         "}",
@@ -2853,6 +3005,8 @@ def cmd_run(args: argparse.Namespace) -> int:
             )
             return 2
         binary = str(Path(binary).resolve())
+    elif agent == "agy" and eff_model is None:
+        eff_model = AGY_DEFAULT_CLI_MODEL
     if args.worktree and not git_info.get("is_git_repo"):
         detail = f" ({git_info['git_error']})" if git_info.get("git_error") else ""
         print_json(
@@ -4000,7 +4154,7 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="relay.py",
-        description="Unified local CLI relay for mk-agent-delegate (grok, codex, claude).",
+        description="Unified local CLI relay for mk-agent-delegate (grok, codex, claude, agy).",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -4027,17 +4181,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_cfg_set.add_argument(
         "--use-defaults",
         action="store_true",
-        help="Start from built-in defaults (grok, claude, codex).",
+        help="Start from built-in defaults (grok, claude, codex, agy).",
     )
     p_cfg_set.add_argument(
-        "--enabled", help="Comma-separated enabled agents whitelist (e.g. grok,claude)."
+        "--enabled", help="Comma-separated enabled agents whitelist (e.g. grok,claude,agy)."
     )
     p_cfg_set.add_argument("--enable", help="Comma-separated agents to enable and add to priority.")
     p_cfg_set.add_argument(
         "--disable", help="Comma-separated agents to disable and remove from priority."
     )
     p_cfg_set.add_argument(
-        "--priority", help="Comma-separated default agent priority order (e.g. grok,claude,codex)."
+        "--priority",
+        help="Comma-separated default agent priority order (e.g. grok,claude,codex,agy).",
     )
     p_cfg_set.add_argument(
         "--ro-priority", help="Comma-separated priority order for --mode ro, or 'none' to clear."

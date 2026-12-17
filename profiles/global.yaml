@@ -34,7 +34,7 @@ assets:
     description: 口语与比喻意图去噪、项目统一领域语言消歧、常驻规则注入及干净上下文提纯
   mk-agent-delegate:
     kind: skill
-    description: 统一委派本机 Grok Build、Codex 和 Claude Code，支持续聊、审查变更与 Git worktree 并行隔离
+    description: 统一委派本机 Grok Build、Codex、Claude Code 和 Antigravity CLI，支持续聊、审查变更与 Git worktree 并行隔离
   atkits:
     kind: cli
     description: 跨平台安装和管理 Agent 技能与插件

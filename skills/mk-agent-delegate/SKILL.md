@@ -1,8 +1,8 @@
 ---
 name: mk-agent-delegate
-description: 用户希望当前 Agent 通过本机 Grok Build、Codex CLI 或 Claude Code 委派代码调研、功能实现、重构、测试或交叉评审时使用。支持无头 CLI、按 Agent 启用只读 ACP、自包含简报、任务续聊及 Git worktree 协作；未获授权时不启动外部 Worker。
+description: 用户希望当前 Agent 通过本机 Grok Build、Codex CLI、Claude Code 或 Antigravity CLI（agy）委派代码调研、功能实现、重构、测试或交叉评审时使用。支持无头 CLI、按 Agent 启用只读 ACP、自包含简报、任务续聊及 Git worktree 协作；未获授权时不启动外部 Worker。
 metadata:
-  version: 0.2.0
+  version: 0.3.0
 ---
 
 # Coding Agent 委派
@@ -25,14 +25,14 @@ python3 <RELAY> config show
 
 `doctor --no-probe` 只检查配置与可执行文件，不运行 Worker；如需核对二进制版本且有授权，可去掉 `--no-probe`。`available` 不代表认证或沙箱已验证。
 
-默认路由为 `grok > claude > codex`；用户显式指定优先，其次是本地配置。首次无配置时，确认启用名单及顺序后再写入；无需变更时不要自动写用户配置。按 Agent 可配置额外透传的**变量名**，不写变量值：
+默认路由为 `grok > claude > codex > agy`；用户显式指定优先，其次是本地配置。首次无配置时，确认启用名单及顺序后再写入；无需变更时不要自动写用户配置。按 Agent 可配置额外透传的**变量名**，不写变量值：
 
 ```bash
 python3 <RELAY> config set --enabled grok,claude --priority grok,claude
 python3 <RELAY> config set --agent-default <agent> --env-allowlist TEAM_GATEWAY_TOKEN,HTTPS_PROXY
 ```
 
-只想让 Grok 的只读任务使用原生 ACP 时，可用 `config set --agent-default grok --ro-transport acp`；Claude 和写入任务继续使用 CLI。启用 ACP 不会自动复用 Grok 的登录文件。具体认证方式、路由和安装边界见[适配器说明](references/adapters.md)。
+只想让 Grok 或 Antigravity（`agy`）的只读任务使用原生 ACP 时，可用 `config set --agent-default <grok|agy> --ro-transport acp`；其余 Agent 和写入任务继续使用 CLI。启用 ACP 不会自动复用 Grok 或 Antigravity 的登录文件。具体认证方式、路由和安装边界见[适配器说明](references/adapters.md)。
 
 ## 2. 准备简报并派活
 

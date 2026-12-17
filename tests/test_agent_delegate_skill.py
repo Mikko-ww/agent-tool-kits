@@ -694,6 +694,7 @@ def test_cli_only_config_save_and_acp_rollback_do_not_emit_new_keys(relay, capsy
             "grok": {"transport", "model", "effort", "max_turns", "env_allowlist"},
             "claude": {"transport", "model", "effort", "max_budget_usd", "env_allowlist"},
             "codex": {"transport", "model", "effort", "env_allowlist"},
+            "agy": {"transport", "model", "effort", "env_allowlist"},
         }
         for agent, params in saved["agent_defaults"].items():
             assert set(params) <= keys_0_1_0[agent]
@@ -927,3 +928,377 @@ def test_cleanup_checks_task_ownership_even_with_explicit_discard(relay, worktre
     assert relay.main(["cleanup", "--task", "tree", "--discard-worktree-changes"]) != 0
     assert worktree.exists()
     assert "ownership marker" in capsys.readouterr().out
+
+
+def test_agy_cli_modes_default_model_and_resume(relay, tmp_path, monkeypatch, capsys):
+    calls = []
+
+    def fake_worker(**kwargs):
+        calls.append(kwargs)
+        turn = len(calls)
+        return (
+            0,
+            "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "event": "init",
+                            "conversation_id": "agy-conv-1",
+                            "init": {"model": "gemini-4-neon-medium"},
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "event": "result",
+                            "result": {
+                                "conversation_id": "agy-conv-1",
+                                "status": "SUCCESS",
+                                "response": f"turn {turn} ok",
+                                "duration_seconds": 1.2,
+                                "num_turns": turn,
+                                "usage": {
+                                    "input_tokens": 10,
+                                    "output_tokens": 5,
+                                    "total_tokens": 15,
+                                },
+                            },
+                        }
+                    ),
+                ]
+            ),
+            "",
+            False,
+            0.2,
+        )
+
+    monkeypatch.setattr(relay, "execute_subprocess", fake_worker)
+    work = tmp_path / "repo"
+    work.mkdir()
+
+    # 1. Read-only mode: no --mode plan, --sandbox, deny write_file(*)/command(*), default model
+    assert (
+        relay.main(
+            [
+                "run",
+                "--agent",
+                "agy",
+                "--cwd",
+                str(work),
+                "--task-id",
+                "agy-ro",
+                "--prompt",
+                "inspect files",
+            ]
+        )
+        == 0
+    )
+    ro_out = json.loads(capsys.readouterr().out)
+    assert ro_out["status"] == "ok"
+    assert ro_out["summary"] == "turn 1 ok"
+    assert ro_out["session_id"] == "agy-conv-1"
+    assert ro_out["usage"]["model"] == "gemini-4-neon-medium"
+    assert ro_out["usage"]["num_turns"] == 1
+
+    ro_cmd = calls[0]["cmd"]
+    assert "--mode" not in ro_cmd
+    assert "--sandbox" in ro_cmd
+    assert "--disable-slash-commands" in ro_cmd
+    assert (
+        "--input-format" in ro_cmd and ro_cmd[ro_cmd.index("--input-format") + 1] == "stream-json"
+    )
+    assert (
+        "--output-format" in ro_cmd and ro_cmd[ro_cmd.index("--output-format") + 1] == "stream-json"
+    )
+    assert ro_cmd[ro_cmd.index("--model") + 1] == "gemini-4-neon-medium"
+    ro_settings = json.loads(ro_cmd[ro_cmd.index("--settings") + 1])
+    assert ro_settings == {"permissions": {"deny": ["write_file(*)", "command(*)"]}}
+    stdin_msg = json.loads(calls[0]["stdin_payload"])
+    assert stdin_msg["event"] == "user"
+    assert "inspect files" in stdin_msg["message"]["content"]
+
+    # 2. Resume preserves default model and passes --conversation
+    assert relay.main(["resume", "--task", "agy-ro", "--prompt", "follow up"]) == 0
+    res_out = json.loads(capsys.readouterr().out)
+    assert res_out["summary"] == "turn 2 ok"
+    res_cmd = calls[1]["cmd"]
+    assert res_cmd[res_cmd.index("--conversation") + 1] == "agy-conv-1"
+    assert res_cmd[res_cmd.index("--model") + 1] == "gemini-4-neon-medium"
+
+    # 3. Edit mode without --allowed-tools: accept-edits + scoped write_file + deny command(*)
+    assert (
+        relay.main(
+            [
+                "run",
+                "--agent",
+                "agy",
+                "--mode",
+                "edit",
+                "--cwd",
+                str(work),
+                "--task-id",
+                "agy-edit-plain",
+                "--model",
+                "gemini-4-carbon-high",
+                "--effort",
+                "high",
+                "--prompt",
+                "edit file",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    edit_cmd = calls[2]["cmd"]
+    assert edit_cmd[edit_cmd.index("--mode") + 1] == "accept-edits"
+    assert edit_cmd[edit_cmd.index("--model") + 1] == "gemini-4-carbon-high"
+    assert edit_cmd[edit_cmd.index("--effort") + 1] == "high"
+    edit_settings = json.loads(edit_cmd[edit_cmd.index("--settings") + 1])
+    assert edit_settings == {
+        "permissions": {
+            "allow": [f"write_file({work.resolve()})"],
+            "deny": ["command(*)"],
+        }
+    }
+
+    # 4. Edit mode with --allowed-tools: unlocks specified command + exact-prefix git deny rules
+    assert (
+        relay.main(
+            [
+                "run",
+                "--agent",
+                "agy",
+                "--mode",
+                "edit",
+                "--cwd",
+                str(work),
+                "--task-id",
+                "agy-edit-tools",
+                "--allowed-tools",
+                "command(pytest)",
+                "--prompt",
+                "edit and test",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    edit_tools_settings = json.loads(calls[3]["cmd"][calls[3]["cmd"].index("--settings") + 1])
+    assert edit_tools_settings == {
+        "permissions": {
+            "allow": [f"write_file({work.resolve()})", "command(pytest)"],
+            "deny": ["command(git push)", "command(git commit)", "command(git reset --hard)"],
+        }
+    }
+
+    # 5. Auto mode: --mode auto + command(*) allow + exact-prefix git deny rules
+    assert (
+        relay.main(
+            [
+                "run",
+                "--agent",
+                "agy",
+                "--mode",
+                "auto",
+                "--cwd",
+                str(work),
+                "--task-id",
+                "agy-auto",
+                "--prompt",
+                "build and test",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    auto_cmd = calls[4]["cmd"]
+    assert auto_cmd[auto_cmd.index("--mode") + 1] == "auto"
+    auto_settings = json.loads(auto_cmd[auto_cmd.index("--settings") + 1])
+    assert auto_settings == {
+        "permissions": {
+            "allow": [f"write_file({work.resolve()})", "command(*)"],
+            "deny": ["command(git push)", "command(git commit)", "command(git reset --hard)"],
+        }
+    }
+
+
+def test_agy_output_error_and_denied_actions_parsing(relay, tmp_path, monkeypatch, capsys):
+    single_err = json.dumps(
+        {
+            "conversation_id": "",
+            "status": "ERROR",
+            "response": "",
+            "error": "Eligibility check failed",
+        }
+    )
+    monkeypatch.setattr(
+        relay, "execute_subprocess", lambda **kwargs: (1, single_err, "", False, 0.1)
+    )
+    assert (
+        relay.main(
+            [
+                "run",
+                "--agent",
+                "agy",
+                "--cwd",
+                str(tmp_path),
+                "--task-id",
+                "agy-err",
+                "--prompt",
+                "fail",
+            ]
+        )
+        == 1
+    )
+    err_out = json.loads(capsys.readouterr().out)
+    assert err_out["status"] == "error"
+    assert "Eligibility check failed" in err_out["error_reason"]
+
+    denied_stream = "\n".join(
+        [
+            json.dumps({"event": "init", "conversation_id": "agy-denied-1", "init": {}}),
+            json.dumps(
+                {
+                    "event": "result",
+                    "result": {
+                        "conversation_id": "agy-denied-1",
+                        "status": "SUCCESS",
+                        "response": "",
+                        "denied_actions": [{"action": "write_file", "display_name": "Edit"}],
+                    },
+                }
+            ),
+        ]
+    )
+    monkeypatch.setattr(
+        relay, "execute_subprocess", lambda **kwargs: (0, denied_stream, "", False, 0.1)
+    )
+    assert (
+        relay.main(
+            [
+                "run",
+                "--agent",
+                "agy",
+                "--cwd",
+                str(tmp_path),
+                "--task-id",
+                "agy-denied",
+                "--prompt",
+                "denied",
+            ]
+        )
+        == 1
+    )
+    denied_out = json.loads(capsys.readouterr().out)
+    assert denied_out["status"] == "error"
+    assert "denied_actions: write_file" in denied_out["error_reason"]
+    assert any("denied tool action(s): write_file" in w for w in denied_out["policy_warnings"])
+
+
+def test_agy_env_allowlist_and_isolation(relay, tmp_path, monkeypatch, capsys):
+    calls = []
+
+    def fake_worker(**kwargs):
+        calls.append(kwargs)
+        return (
+            0,
+            json.dumps(
+                {
+                    "event": "result",
+                    "result": {
+                        "conversation_id": "agy-env-1",
+                        "status": "SUCCESS",
+                        "response": "ok",
+                    },
+                }
+            ),
+            "",
+            False,
+            0.1,
+        )
+
+    monkeypatch.setattr(relay, "execute_subprocess", fake_worker)
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-gemini-key")
+    monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "fake-gcp-proj")
+    monkeypatch.setenv("GOOGLE_CLOUD_LOCATION", "global")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "fake-claude-secret")
+    monkeypatch.setenv("XAI_API_KEY", "fake-grok-secret")
+    monkeypatch.setenv("OPENAI_API_KEY", "fake-codex-secret")
+
+    assert (
+        relay.main(
+            [
+                "run",
+                "--agent",
+                "agy",
+                "--cwd",
+                str(tmp_path),
+                "--task-id",
+                "agy-env",
+                "--prompt",
+                "check env",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    env = calls[0]["env"]
+    assert env["GEMINI_API_KEY"] == "fake-gemini-key"
+    assert env["GOOGLE_CLOUD_PROJECT"] == "fake-gcp-proj"
+    assert env["GOOGLE_CLOUD_LOCATION"] == "global"
+    assert not {"ANTHROPIC_API_KEY", "XAI_API_KEY", "OPENAI_API_KEY"} & env.keys()
+
+    assert relay.main(["doctor", "--no-probe"]) == 0
+    doc = json.loads(capsys.readouterr().out)
+    assert "agy" in doc["agents"]
+    assert "agy" in doc["acp"]
+
+
+def test_agy_native_acp_config_launch_and_resume(relay, acp_worker, monkeypatch, capsys):
+    argv, discoveries = acp_worker
+    assert (
+        relay.main(
+            [
+                "config",
+                "set",
+                "--enabled",
+                "agy",
+                "--priority",
+                "agy",
+                "--agent-default",
+                "agy",
+                "--ro-transport",
+                "acp",
+                "--env-allowlist",
+                "STUB_ACP_BEHAVIOR",
+            ]
+        )
+        == 0
+    )
+    cfg_out = json.loads(capsys.readouterr().out)
+    assert cfg_out["config"]["agent_defaults"]["agy"]["model"] is None
+    assert cfg_out["config"]["agent_defaults"]["agy"]["ro_transport"] == "acp"
+
+    sandbox_cmds = []
+    orig_readonly_command = relay.acp_client.readonly_command
+
+    def capture_readonly(cmd_argv, state, scratch, workspace):
+        sandbox_cmds.append(cmd_argv)
+        return orig_readonly_command(cmd_argv, state, scratch, workspace)
+
+    monkeypatch.setattr(relay.acp_client, "readonly_command", capture_readonly)
+
+    # Run via ro-transport acp (must NOT be blocked by built-in CLI default model)
+    assert relay.main(["run", "--agent", "agy", "--cwd", argv[4], "--prompt", "read"]) == 0
+    first = json.loads(capsys.readouterr().out)
+    assert first["agent"] == "agy"
+    assert first["transport"] == "acp"
+    assert first["mode"] == "ro"
+    assert first["summary"] == "first answer"
+    assert discoveries == ["agy"]
+    assert sandbox_cmds[0][1:] == ["acp", "--disable-telemetry"]
+    assert sandbox_cmds[0][0].endswith("fake_acp.py")
+
+    assert relay.main(["resume", "--task", first["task_id"], "--prompt", "again"]) == 0
+    resumed = json.loads(capsys.readouterr().out)
+    assert resumed["summary"] == "continued"
+    assert resumed["session_id"] == first["session_id"]
