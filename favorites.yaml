@@ -38,3 +38,9 @@ external_skills:
   huashu-design:
     source: alchaincyf/huashu-design
     description: 用 HTML 制作高保真交互原型、幻灯片、动画和可视化，并支持设计评审
+  modern-web-guidance:
+    source: GoogleChrome/modern-web-guidance
+    description: 检索现代 Web（HTML/CSS/前端 JS）最佳实践，并扫描升级遗留代码
+  chrome-extensions:
+    source: GoogleChrome/modern-web-guidance
+    description: 开发和调试 Manifest V3 Chrome 扩展，辅助应用店发布
