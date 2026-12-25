@@ -44,3 +44,6 @@ external_skills:
   chrome-extensions:
     source: GoogleChrome/modern-web-guidance
     description: 开发和调试 Manifest V3 Chrome 扩展，辅助应用店发布
+  sculta:
+    source: wrong-nebula/sculta
+    description: 用 Sculta 无头引擎创建、转换、渲染和导出水密 3D/CAD 模型（需配合 sculta CLI 或 MCP）
