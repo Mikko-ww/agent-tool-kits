@@ -35,6 +35,9 @@ assets:
   mk-agent-delegate:
     kind: skill
     description: 统一委派本机 Grok Build、Codex、Claude Code 和 Antigravity CLI，支持续聊、审查变更与 Git worktree 并行隔离
+  mk-verified-delivery-loop:
+    kind: skill
+    description: 跨端通用的 7 步自主开发交付闭环，覆盖方案压测、对抗评审与证据核实、编码测试及受控交付
   atkits:
     kind: cli
     description: 跨平台安装和管理 Agent 技能与插件
